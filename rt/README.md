@@ -51,7 +51,8 @@ Off by default. When off, **no network port is open**.
 rt remote on --for 2h     # or without --for: stays on until `rt remote off`
 ```
 
-It prints the address (`http://<your-mac>.local:7681`) and a **QR code**. The first time, scan it with the
+It prints the address (`http://<your-mac>.local:7681`) and a **QR code** (about 30 lines tall: make the window
+tall enough to show all of it). The first time, scan it with the
 iPhone's Camera app: Safari opens the page and the phone is paired (the code works once, for 10 minutes).
 From then on, just open the address (bookmark it, or *Share > Add to Home Screen*). No QR handy?
 `rt remote pair` shows a new code you can type on the page.
@@ -69,8 +70,9 @@ From then on, just open the address (bookmark it, or *Share > Add to Home Screen
   or **New session** to start a shell in your home folder.
 - **Key bar**: `Esc`, `⏎`, arrows, `1` `2` `3` (Claude Code menus), `⇧Tab` (Claude's mode), `^C`, `Tab`,
   sticky `Ctrl`, `/`, `|`, `~`, `-`, `^D`, `^R`, `PgUp`/`PgDn`. Scroll the bar sideways for more.
-- **Keyboard** button: opens the iPhone keyboard for direct typing. Tapping the terminal doesn't, so reading
-  and pressing keys never pops it up by accident.
+- **Keyboard** button: opens the iPhone keyboard for direct typing, dictation included (rt sends only the
+  changes, so dictation revising its own text doesn't duplicate words). Tapping the terminal doesn't open it,
+  so reading and pressing keys never pops it up by accident.
 - **Compose** button (pencil): a normal text box (autocorrect, dictation, paste). **Send** types the text then
   Enter, which is the comfortable way to write prompts to Claude.
 - Swipe on the terminal to scroll back (in full-screen apps like vim, a swipe sends arrow keys).

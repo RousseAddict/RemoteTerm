@@ -24,7 +24,8 @@ impl<'a> Remote<'a> {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "rt remote on failed: {stdout}{}", String::from_utf8_lossy(&out.stderr));
         assert!(stdout.contains("Remote access is ON"), "{stdout}");
-        assert!(stdout.contains("type this code on the page"), "{stdout}");
+        assert!(stdout.contains("on the page (one device, 10 min)"), "{stdout}");
+        assert!(stdout.contains("\x1b[40m") && !stdout.contains('█'), "QR code drawn with background colours");
         let state = fs::read_to_string(env.paths.remote_state()).expect("state file");
         let port = state.lines().find_map(|l| l.strip_prefix("port=")).unwrap().parse().unwrap();
         Remote { env, port }
@@ -243,6 +244,9 @@ fn remote_access_toggles_the_port_and_serves_the_page() {
     let (status, _, body) = http_get(port, &remote.host(), "/xterm.js");
     assert!(status.contains("200") && body.len() > 100_000);
     assert!(http_get(port, &remote.host(), "/nope").0.contains("404"));
+    // The QR code's upper-case link redirects to the page with the code in the #fragment.
+    let (status, head, _) = http_get(port, &remote.host(), "/P/ABCD2345");
+    assert!(status.contains("302") && head.contains("Location: /#pair=ABCD2345"), "{head}");
     // DNS rebinding: a foreign host name pointing at this Mac is refused.
     assert!(http_get(port, &format!("evil.example:{port}"), "/").0.contains("421"));
 

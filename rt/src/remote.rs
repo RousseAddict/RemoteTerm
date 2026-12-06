@@ -298,26 +298,34 @@ pub fn urls(port: u16) -> Urls {
     Urls { on_lan: ip.is_some(), ip: ip.filter(|i| *i != main), main }
 }
 
-/// A QR code drawn with half blocks, dark on light whatever the terminal's colours.
-pub fn qr_text(data: &str) -> Option<String> {
+/// The link inside the pairing QR code: all upper case, so the QR code can use its compact
+/// alphanumeric mode (smaller code). Host names are case-insensitive; `/P/CODE` redirects to the
+/// page with the code in its `#fragment`.
+pub fn pairing_link(url: &str, code: &str) -> String {
+    format!("{}/P/{code}", url.to_ascii_uppercase())
+}
+
+/// A QR code drawn with background colours, two spaces per module (about square). Block
+/// characters would be smaller, but Terminal.app leaves gaps between their rows, which breaks
+/// scanning; background colour always fills the whole cell. Returns the text and its height.
+pub fn qr_text(data: &str) -> Option<(String, usize)> {
     let qr = qrcodegen::QrCode::encode_text(data, qrcodegen::QrCodeEcc::Low).ok()?;
     let (n, border) = (qr.size(), 2);
     let mut s = String::new();
-    let mut y = -border;
-    while y < n + border {
-        s.push_str("  \x1b[30;107m");
+    for y in -border..n + border {
+        s.push_str("  ");
+        let mut current = None;
         for x in -border..n + border {
-            s.push(match (qr.get_module(x, y), qr.get_module(x, y + 1)) {
-                (true, true) => '█',
-                (true, false) => '▀',
-                (false, true) => '▄',
-                (false, false) => ' ',
-            });
+            let dark = qr.get_module(x, y);
+            if current != Some(dark) {
+                s.push_str(if dark { "\x1b[40m" } else { "\x1b[107m" });
+                current = Some(dark);
+            }
+            s.push_str("  ");
         }
         s.push_str("\x1b[0m\n");
-        y += 2;
     }
-    Some(s)
+    Some((s, (n + 2 * border) as usize))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -568,6 +576,15 @@ fn handle(ctx: &Arc<Ctx>, stream: TcpStream, peer: SocketAddr) -> io::Result<()>
             return ws::respond(&mut w, 400, "Bad Request", "text/plain", &[], format!("{e}\n").as_bytes());
         }
         return websocket(ctx, reader, w, peer);
+    }
+    // Pairing link from the QR code: /P/CODE → the page, with the code in the #fragment (never
+    // sent to the server again, and removed from the address bar by the page).
+    if let Some(code) = req.path.strip_prefix("/P/").or_else(|| req.path.strip_prefix("/p/")) {
+        let code = normalize_code(code);
+        if !code.is_empty() && code.len() <= 16 {
+            let location = format!("/#pair={code}");
+            return ws::respond(&mut w, 302, "Found", "text/plain", &[("Location", &location)], b"");
+        }
     }
     match asset(&req.path) {
         Some((content_type, body)) => {
@@ -968,8 +985,13 @@ mod tests {
     }
 
     #[test]
-    fn qr_renders() {
-        let q = qr_text("http://my-mac.local:7681/#pair=ABCD2345").unwrap();
-        assert!(q.lines().count() > 10 && q.contains('█'));
+    fn qr_renders_compact_and_gapless() {
+        let link = pairing_link("http://my-mac.local:7681", "ABCD2345");
+        assert_eq!(link, "HTTP://MY-MAC.LOCAL:7681/P/ABCD2345");
+        let (q, height) = qr_text(&link).unwrap();
+        // Alphanumeric mode keeps this link in a version 2 code (25 modules + 2x2 border).
+        assert_eq!(height, 29);
+        assert_eq!(q.lines().count(), 29);
+        assert!(!q.contains('█') && !q.contains('▀'), "no block glyphs: background colours only");
     }
 }

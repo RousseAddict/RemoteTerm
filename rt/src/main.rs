@@ -538,19 +538,27 @@ fn remote_on(paths: &Paths, args: &[String]) -> i32 {
             return 1;
         }
     };
-    print_pairing(&urls.main, &code);
     let devices = remote::load_devices(paths).len();
     println!("  Paired devices: {devices}    Turn off: rt remote off");
     println!("  Plain HTTP, not encrypted: use it on your home Wi-Fi only.");
+    print_pairing(&urls.main, &code);
     0
 }
 
+/// Pairing instructions, with the QR code printed last so it stays fully on screen.
 fn print_pairing(url: &str, code: &str) {
     println!();
-    println!("  New device? Scan with the Camera app (one device, valid {} min):", remote::PAIR_TTL_SECS / 60);
-    if let Some(qr) = remote::qr_text(&format!("{url}/#pair={code}")) {
+    println!(
+        "  New device? Scan this with the Camera app, or type {} on the page (one device, {} min):",
+        remote::format_code(code),
+        remote::PAIR_TTL_SECS / 60
+    );
+    if let Some((qr, height)) = remote::qr_text(&remote::pairing_link(url, code)) {
+        if let Some((rows, _)) = term::window_size(1)
+            && (rows as usize) < height + 2
+        {
+            println!("  (make this window at least {} lines tall to see the whole code)", height + 2);
+        }
         print!("{qr}");
     }
-    println!("  or type this code on the page: {}", remote::format_code(code));
-    println!();
 }

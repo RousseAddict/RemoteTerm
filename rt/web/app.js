@@ -385,11 +385,16 @@ for (const [label, value] of KEYS) {
     e.preventDefault();
     if (value === 'ctrl') return setCtrl(!state.ctrl);
     let seq = value;
-    if (ARROWS[value]) seq = (term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + ARROWS[value];
+    if (ARROWS[value]) seq = arrow(ARROWS[value]);
     else if (state.ctrl && seq.length === 1) { seq = ctrlChar(seq); setCtrl(false); }
     sendInput(seq);
+    resetDirect(); // the terminal line changed under the typing field
   });
   $('keyrow').appendChild(b);
+}
+
+function arrow(letter) {
+  return (term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + letter;
 }
 
 function setCtrl(on) {
@@ -398,13 +403,77 @@ function setCtrl(on) {
   if (b) b.classList.toggle('on', on);
 }
 
+// Typing on touch devices goes through our own hidden field, not xterm's. iOS dictation (and
+// autocorrect, predictive text) keep rewriting text they already inserted: "hello" becomes
+// "hello world", then "Hello world." xterm.js forwards each rewrite as new keystrokes, so words
+// pile up. Here the field keeps what was typed on the current line; on every change we send
+// backspaces for what differs from what we already sent, then the new text. The field is
+// emptied whenever the terminal line changes some other way (Enter, a key-bar key, compose).
+const direct = $('direct');
+let directSent = '';
+
+function resetDirect() {
+  direct.value = '';
+  directSent = '';
+}
+
+function syncDirect(value) {
+  const before = Array.from(directSent);
+  const after = Array.from(value); // code points, like the terminal's backspace
+  let same = 0;
+  while (same < before.length && same < after.length && before[same] === after[same]) same++;
+  const added = after.slice(same).join('');
+  if (state.ctrl && before.length === same && after.length === same + 1) {
+    // Sticky Ctrl applies to the next typed character.
+    sendInput(ctrlChar(added));
+    setCtrl(false);
+    resetDirect();
+    return;
+  }
+  const out = '\x7f'.repeat(before.length - same) + added;
+  if (out) sendInput(out);
+  directSent = value;
+}
+
+direct.addEventListener('input', () => {
+  const value = direct.value;
+  const nl = value.indexOf('\n');
+  if (nl < 0) return syncDirect(value);
+  syncDirect(value.slice(0, nl)); // a dictated or pasted newline submits the line
+  sendInput('\r');
+  resetDirect();
+});
+
+direct.addEventListener('keydown', (e) => {
+  if (e.isComposing) return;
+  const arrows = { ArrowUp: 'A', ArrowDown: 'B', ArrowRight: 'C', ArrowLeft: 'D' };
+  let seq = null;
+  if (arrows[e.key]) seq = arrow(arrows[e.key]);
+  else if (e.key === 'Escape') seq = '\x1b';
+  else if (e.key === 'Tab') seq = e.shiftKey ? '\x1b[Z' : '\t';
+  else if (e.ctrlKey && e.key.length === 1) seq = ctrlChar(e.key);
+  else if (e.key === 'Enter') { syncDirect(direct.value); seq = '\r'; }
+  else if (e.key === 'Backspace' && direct.value === '') seq = '\x7f'; // nothing left in the field
+  if (seq === null) return;
+  e.preventDefault();
+  sendInput(seq);
+  resetDirect();
+});
+
+const typingField = () => (isTouch ? direct : term.textarea);
+
 $('kbd').addEventListener('pointerdown', (e) => {
   e.preventDefault();
-  const ta = term.textarea;
-  if (ta && document.activeElement === ta) term.blur(); else term.focus();
+  const el = typingField();
+  if (!el) return;
+  if (document.activeElement === el) el.blur();
+  else { resetDirect(); el.focus(); }
 });
-term.textarea && term.textarea.addEventListener('focus', () => { $('kbd').classList.add('on'); $('kbd').setAttribute('aria-pressed', 'true'); });
-term.textarea && term.textarea.addEventListener('blur', () => { $('kbd').classList.remove('on'); $('kbd').setAttribute('aria-pressed', 'false'); });
+for (const el of [direct, term.textarea]) {
+  if (!el) continue;
+  el.addEventListener('focus', () => { $('kbd').classList.add('on'); $('kbd').setAttribute('aria-pressed', 'true'); });
+  el.addEventListener('blur', () => { $('kbd').classList.remove('on'); $('kbd').setAttribute('aria-pressed', 'false'); });
+}
 
 $('compose-btn').addEventListener('click', () => {
   const on = !$('compose-btn').classList.contains('on');
@@ -438,6 +507,7 @@ function sendCompose() {
   } else {
     sendInput('\r');
   }
+  resetDirect();
   ta.value = '';
   autosize();
   ta.focus();

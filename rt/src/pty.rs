@@ -72,6 +72,10 @@ pub fn spawn(shell: &str, cwd: &str, env: &[String], rows: u16, cols: u16, sessi
             if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // The daemon ignores SIGHUP, and an ignored signal stays ignored across exec: give the
+            // session the default, so closing its window can end it (bash and zsh reset it
+            // themselves, dash and most programs don't).
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
             Ok(())
         });
     }

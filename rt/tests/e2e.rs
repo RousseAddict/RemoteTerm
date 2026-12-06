@@ -1,4 +1,4 @@
-//! End-to-end tests of the local core: real daemon binary, isolated RT_DIR + HOME, /bin/sh.
+//! End-to-end tests of the local core: real daemon binary, isolated RT_DIR + HOME, dash as the shell.
 mod common;
 
 use common::*;

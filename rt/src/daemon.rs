@@ -13,7 +13,7 @@
 //! - The daemon exits by itself when no sessions are left.
 use crate::paths::Paths;
 use crate::proto::{self, AttachReq, ClientKind, Dec, Enc};
-use crate::{lock, pty, term};
+use crate::{claude, lock, pty, term};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -37,6 +37,8 @@ const SCROLLBACK_LINES: usize = 0;
 /// Max queued output chunks per client before it is considered lagging and resynced by snapshot.
 const CLIENT_QUEUE: usize = 256;
 const IDLE_EXIT_AFTER: Duration = Duration::from_secs(3);
+/// Time after the last hook event before the screen is used to double-check Claude's state.
+const CLAUDE_SETTLE: Duration = Duration::from_secs(3);
 
 struct Daemon {
     sessions: Mutex<BTreeMap<u32, Arc<Session>>>,
@@ -56,6 +58,116 @@ struct Session {
     writer: Mutex<File>,
     exit_code: Mutex<Option<i32>>,
     inner: Mutex<Inner>,
+    /// What Claude Code is doing in this session, from its hooks (M3). None = no Claude here.
+    /// Lock order: `claude` before `inner`, never the reverse.
+    claude: Mutex<Option<Claude>>,
+}
+
+/// Claude Code's state in a session, as reported by `rt hook`.
+struct Claude {
+    /// "idle" (ready, nothing asked yet), "working", "needs" (waiting for the user: permission,
+    /// question, plan approval) or "done" (finished its turn, waiting for the next prompt).
+    state: &'static str,
+    /// When `state` last changed.
+    since: SystemTime,
+    last_event: Instant,
+    /// Current or last tool call, e.g. "Bash: npm test".
+    activity: String,
+    /// The prompt (working), the notification (needs) or Claude's last reply (done).
+    detail: String,
+    /// Permission mode (default, acceptEdits, plan, auto…).
+    mode: String,
+}
+
+impl Claude {
+    fn set(&mut self, state: &'static str) {
+        if self.state != state {
+            self.state = state;
+            self.since = SystemTime::now();
+        }
+    }
+}
+
+/// Update a session's Claude state from one hook event.
+fn on_hook(sess: &Session, ev: &proto::HookEvent) {
+    let mut slot = lock(&sess.claude);
+    if ev.event == "SessionEnd" {
+        *slot = None;
+        return;
+    }
+    let c = slot.get_or_insert_with(|| Claude {
+        state: "idle",
+        since: SystemTime::now(),
+        last_event: Instant::now(),
+        activity: String::new(),
+        detail: String::new(),
+        mode: String::new(),
+    });
+    c.last_event = Instant::now();
+    if !ev.mode.is_empty() {
+        c.mode = ev.mode.clone();
+    }
+    match ev.event.as_str() {
+        "SessionStart" => {
+            c.set("idle");
+            c.activity.clear();
+            c.detail.clear();
+        }
+        "UserPromptSubmit" => {
+            c.state = "working";
+            c.since = SystemTime::now(); // a new turn starts the clock again
+            c.activity.clear();
+            c.detail = ev.detail.clone();
+        }
+        "PreToolUse" => {
+            let tool = ev.activity.split(':').next().unwrap_or("");
+            c.set(if claude::ASKING_TOOLS.contains(&tool) { "needs" } else { "working" });
+            c.activity = ev.activity.clone();
+        }
+        "PermissionRequest" => {
+            c.set("needs");
+            c.activity = ev.activity.clone();
+        }
+        "Notification" if ev.kind == "permission_prompt" => {
+            c.set("needs");
+            if c.activity.is_empty() {
+                c.detail = ev.detail.clone();
+            }
+        }
+        "PostToolUse" | "PostToolUseFailure" if c.state == "needs" => c.set("working"),
+        "Stop" => {
+            c.set("done");
+            c.activity.clear();
+            c.detail = ev.detail.clone();
+        }
+        _ => {}
+    }
+}
+
+/// Safety net for the hooks, which don't report everything (a permission answered "no" with Esc,
+/// an interrupted turn, Claude exiting without SessionEnd). A few seconds after the last event,
+/// the screen decides: a choice menu = needs you, "esc to interrupt" = working, neither = idle;
+/// and the shell back at its prompt = Claude is gone.
+fn check_claude(sess: &Session) {
+    let mut slot = lock(&sess.claude);
+    let Some(c) = slot.as_mut() else { return };
+    if c.last_event.elapsed() < CLAUDE_SETTLE {
+        return;
+    }
+    if pty::foreground_pgrp(sess.master.as_raw_fd()) == Some(sess.pid) {
+        *slot = None;
+        return;
+    }
+    if c.state == "working" || c.state == "needs" {
+        let screen = lock(&sess.inner).parser.screen().contents();
+        if claude::shows_choice_menu(&screen) {
+            c.set("needs");
+        } else if claude::shows_busy(&screen) {
+            c.set("working");
+        } else {
+            c.set("idle");
+        }
+    }
 }
 
 struct Inner {
@@ -197,6 +309,7 @@ pub fn run(paths: &Paths, foreground: bool) -> io::Result<()> {
             let sessions: Vec<Arc<Session>> = lock(&d.sessions).values().cloned().collect();
             for sess in &sessions {
                 enforce_size(sess);
+                check_claude(sess);
             }
             let idle = sessions.is_empty() && d.connections.load(Ordering::SeqCst) == 0;
             if idle && d.started.elapsed() > IDLE_EXIT_AFTER {
@@ -286,6 +399,11 @@ fn handle(d: &Arc<Daemon>, mut sock: UnixStream) -> io::Result<()> {
                 Ok(format!("sent {} bytes to session {}\n", data.len(), sess.id))
             })
         }
+        proto::HOOK => proto::HookEvent::decode(&payload).and_then(|ev| {
+            let sess = find_session(d, &ev.target)?;
+            on_hook(&sess, &ev);
+            Ok(String::new())
+        }),
         _ => Err(proto::invalid(format!("unknown request {ty:#x}"))),
     };
     match result {
@@ -313,6 +431,7 @@ fn create_session(d: &Arc<Daemon>, req: &AttachReq) -> io::Result<Arc<Session>> 
         master,
         writer: Mutex::new(writer),
         exit_code: Mutex::new(None),
+        claude: Mutex::new(None),
         inner: Mutex::new(Inner {
             parser: vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK_LINES),
             rows,
@@ -502,12 +621,33 @@ fn list(d: &Daemon) -> String {
         };
         let running = pty::foreground_pgrp(s.master.as_raw_fd()).map(pty::proc_name).unwrap_or_default();
         let age = s.created.elapsed().map(|e| e.as_secs()).unwrap_or(0);
+        // Claude fields (empty without Claude): state, since (Unix time), activity, detail, mode.
+        let claude = match &*lock(&s.claude) {
+            Some(c) => format!(
+                "{}\t{}\t{}\t{}\t{}",
+                c.state,
+                unix(c.since),
+                field(&c.activity),
+                field(&c.detail),
+                field(&c.mode)
+            ),
+            None => "\t\t\t\t".to_string(),
+        };
         out.push_str(&format!(
-            "session\t{}\t{}\t{}\t{}x{}\t{}\t{}\t{}\t{}\n",
-            s.id, s.name, windows, cols, rows, running, s.cwd, age, remote
+            "session\t{}\t{}\t{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            s.id, s.name, windows, cols, rows, running, s.cwd, age, remote, claude, unix(s.created)
         ));
     }
     out
+}
+
+fn unix(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A LIST field: no tabs or newlines.
+fn field(s: &str) -> String {
+    s.replace(['\t', '\n', '\r'], " ")
 }
 
 fn kill(d: &Daemon, target: &str) -> io::Result<String> {

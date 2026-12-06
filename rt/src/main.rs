@@ -1,6 +1,6 @@
 use rt::client::{self, AttachEnd};
 use rt::paths::Paths;
-use rt::{daemon, proto, pty, remote, term};
+use rt::{claude, daemon, proto, pty, remote, term};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -20,6 +20,12 @@ Usage:
   rt send ID|NAME TEXT  Type TEXT into the session (escapes: \\r Enter, \\e Esc, \\t, \\n, \\xNN, \\\\)
   rt status             Show what is on
   rt enable | disable   Local toggle: new windows run inside rt, or plain shells
+
+Claude Code (session states on the phone: working / needs you / done):
+  rt claude install     Add rt's hooks to ~/.claude/settings.json (backup kept)
+  rt claude uninstall   Remove them (nothing else in the file changes)
+  rt claude status      Show whether they are installed
+  rt hook               (called by Claude Code's hooks; does nothing outside rt)
 
 Remote access (phone/browser on the same Wi-Fi; off by default):
   rt remote on [--for 2h] [--port N]   Open http://<mac>.local:7681 and show a pairing QR code
@@ -53,6 +59,8 @@ fn main() {
         "disable" => cmd_enable(&paths, false),
         "install" => cmd_install(&paths),
         "remote" => cmd_remote(&paths, rest),
+        "hook" => claude::run_hook(&paths),
+        "claude" => cmd_claude(&paths, rest),
         "daemon" => match daemon::run(&paths, rest.iter().any(|a| a == "--foreground")) {
             Ok(()) => 0,
             Err(e) => {
@@ -192,7 +200,7 @@ fn cmd_ls(paths: &Paths) -> i32 {
         return 0;
     }
     let home = std::env::var("HOME").unwrap_or_default();
-    println!("{:<4} {:<12} {:<9} {:<7} {:<8} {:<10} {:<6} CWD", "ID", "NAME", "WINDOWS", "REMOTE", "SIZE", "RUNNING", "AGE");
+    println!("{:<4} {:<12} {:<9} {:<7} {:<8} {:<10} {:<6} {:<14} CWD", "ID", "NAME", "WINDOWS", "REMOTE", "SIZE", "RUNNING", "AGE", "CLAUDE");
     for f in rows {
         let cwd = if !home.is_empty() && f[5].starts_with(&home) { format!("~{}", &f[5][home.len()..]) } else { f[5].to_string() };
         let windows = if f[2] == "0" { "detached".to_string() } else { f[2].to_string() };
@@ -201,7 +209,16 @@ fn cmd_ls(paths: &Paths) -> i32 {
             _ => "-".to_string(),
         };
         let age = human_age(f[6].parse().unwrap_or(0));
-        println!("{:<4} {:<12} {:<9} {:<7} {:<8} {:<10} {:<6} {}", f[0], f[1], windows, remote, f[3], f[4], age, cwd);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let since = human_age(now.saturating_sub(f.get(9).and_then(|s| s.parse().ok()).unwrap_or(now)));
+        let claude = match f.get(8).copied().unwrap_or("") {
+            "" => "-".to_string(),
+            "needs" => format!("NEEDS YOU {since}"),
+            "working" => format!("working {since}"),
+            "done" => format!("done {since}"),
+            other => other.to_string(),
+        };
+        println!("{:<4} {:<12} {:<9} {:<7} {:<8} {:<10} {:<6} {:<14} {}", f[0], f[1], windows, remote, f[3], f[4], age, claude, cwd);
     }
     0
 }
@@ -314,6 +331,13 @@ fn cmd_status(paths: &Paths) -> i32 {
         Err(_) => println!("daemon            : not running (starts with the first rt window)"),
     }
     println!("remote access     : {}", remote_summary(paths));
+    let hooks = match claude::status(&claude::settings_path()) {
+        Ok(evs) if evs.len() == claude::EVENTS.len() => "installed (session states on the phone)".to_string(),
+        Ok(evs) if evs.is_empty() => "not installed (`rt claude install`)".to_string(),
+        Ok(evs) => format!("partly installed ({}/{} events, run `rt claude install`)", evs.len(), claude::EVENTS.len()),
+        Err(e) => format!("unknown ({e})"),
+    };
+    println!("claude hooks      : {hooks}");
     if let Some(id) = inside_session() {
         println!("this terminal     : rt session {id}");
     }
@@ -560,5 +584,63 @@ fn print_pairing(url: &str, code: &str) {
             println!("  (make this window at least {} lines tall to see the whole code)", height + 2);
         }
         print!("{qr}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claude Code hooks
+
+fn cmd_claude(paths: &Paths, args: &[String]) -> i32 {
+    let settings = claude::settings_path();
+    match args.first().map(String::as_str).unwrap_or("status") {
+        "install" => {
+            let command = claude::hook_command(paths, &exe());
+            match claude::install(&settings, &command) {
+                Ok(added) if added.is_empty() => {
+                    println!("rt's hooks are already in {}.", settings.display());
+                    0
+                }
+                Ok(added) => {
+                    println!("Added rt's hook to {} events in {}:", added.len(), settings.display());
+                    println!("  {}", added.join(", "));
+                    println!("  command: {command}  (timeout 5 s; does nothing outside rt sessions)");
+                    println!("Previous file saved as {}.", settings.with_file_name("settings.json.rt-backup").display());
+                    println!("Claude sessions started from now on report their state; running ones may need a restart.");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("rt: {e}");
+                    1
+                }
+            }
+        }
+        "uninstall" => match claude::uninstall(&settings) {
+            Ok(0) => {
+                println!("rt's hooks are not in {}.", settings.display());
+                0
+            }
+            Ok(n) => {
+                println!("Removed {n} rt hook entries from {} (nothing else changed).", settings.display());
+                0
+            }
+            Err(e) => {
+                eprintln!("rt: {e}");
+                1
+            }
+        },
+        "status" => match claude::status(&settings) {
+            Ok(evs) => {
+                println!("{}: rt hooks on {}/{} events", settings.display(), evs.len(), claude::EVENTS.len());
+                0
+            }
+            Err(e) => {
+                eprintln!("rt: {e}");
+                1
+            }
+        },
+        other => {
+            eprintln!("rt: unknown claude command '{other}' (install, uninstall, status)");
+            2
+        }
     }
 }

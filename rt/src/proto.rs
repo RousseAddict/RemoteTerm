@@ -16,6 +16,8 @@ pub const KILL: u8 = 0x12;
 pub const SCREEN: u8 = 0x13;
 /// Type bytes into a session (as if from its keyboard).
 pub const SEND: u8 = 0x14;
+/// A Claude Code hook event for a session (from `rt hook`), see [`HookEvent`].
+pub const HOOK: u8 = 0x15;
 pub const INPUT: u8 = 0x20;
 /// `rows u16, cols u16`. 0x0 = this client is in the background: it no longer counts for the
 /// session size (a phone that locks must give the Mac its full window back).
@@ -217,4 +219,36 @@ pub fn resize_payload(rows: u16, cols: u16) -> Vec<u8> {
     let mut e = Enc::default();
     e.u16(rows).u16(cols);
     e.0
+}
+
+/// What `rt hook` tells the daemon about one Claude Code hook event (already summarised: the
+/// daemon never sees file contents or tool output).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HookEvent {
+    /// The rt session the hook ran in (`$RT_SESSION`).
+    pub target: String,
+    /// `hook_event_name`, e.g. `PreToolUse`.
+    pub event: String,
+    /// `notification_type` for notifications (`permission_prompt`, `idle_prompt`…).
+    pub kind: String,
+    /// The tool call, summarised: `Bash: npm test`, `Edit: src/app.ts`.
+    pub activity: String,
+    /// One line of text: the prompt, the notification message or Claude's last reply.
+    pub detail: String,
+    /// `permission_mode` (default, acceptEdits, plan, auto…).
+    pub mode: String,
+}
+
+impl HookEvent {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Enc::default();
+        e.u16(VERSION).str(&self.target).str(&self.event).str(&self.kind).str(&self.activity).str(&self.detail).str(&self.mode);
+        e.0
+    }
+
+    pub fn decode(p: &[u8]) -> io::Result<Self> {
+        let mut d = Dec::new(p);
+        d.version()?;
+        Ok(HookEvent { target: d.str()?, event: d.str()?, kind: d.str()?, activity: d.str()?, detail: d.str()?, mode: d.str()? })
+    }
 }

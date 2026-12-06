@@ -1,5 +1,5 @@
 //! Shared helpers for the end-to-end tests: real `rt` binary, isolated RT_DIR + HOME,
-//! /bin/sh as the shell.
+//! dash as the shell (see `test_shell`).
 #![allow(dead_code)]
 use rt::client;
 use rt::paths::Paths;
@@ -17,6 +17,13 @@ use std::time::{Duration, Instant};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_rt");
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The shell sessions run in tests. Not macOS's /bin/sh: that is bash 3.2, whose SIGWINCH handler
+/// allocates memory and crashes (SIGILL, "recursively lock an os_unfair_lock") when a resize
+/// lands while it is busy, which resize tests hit now and then. dash ignores SIGWINCH.
+pub fn test_shell() -> &'static str {
+    if std::path::Path::new("/bin/dash").exists() { "/bin/dash" } else { "/bin/sh" }
+}
 
 static MARK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
 
@@ -58,7 +65,7 @@ impl TestEnv {
     pub fn env(&self) -> Vec<String> {
         vec![
             format!("HOME={}", self.home.display()),
-            "SHELL=/bin/sh".into(),
+            format!("SHELL={}", test_shell()),
             "TERM=xterm-256color".into(),
             "PATH=/usr/bin:/bin:/usr/sbin:/sbin".into(),
             "PS1=$ ".into(),
@@ -75,7 +82,7 @@ impl TestEnv {
             target: target.into(),
             name: String::new(),
             cwd: self.home.display().to_string(),
-            shell: "/bin/sh".into(),
+            shell: test_shell().into(),
             env: self.env(),
         }
     }
@@ -88,6 +95,22 @@ impl TestEnv {
         client::request(&self.paths, proto::LIST, "")
             .map(|r| r.lines().filter(|l| l.starts_with("session\t")).map(String::from).collect())
             .unwrap_or_default()
+    }
+
+    /// Run the `rt` CLI with some stdin and extra environment variables.
+    pub fn rt_with(&self, args: &[&str], stdin: &str, extra: &[(&str, &str)]) -> std::process::Output {
+        let mut cmd = Command::new(BIN);
+        cmd.args(args).env_clear().current_dir(&self.home).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for kv in self.env() {
+            let (k, v) = kv.split_once('=').unwrap();
+            cmd.env(k, v);
+        }
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("run rt");
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        child.wait_with_output().expect("rt output")
     }
 
     /// Run the `rt` CLI in this environment.
@@ -145,7 +168,10 @@ impl Output {
             let left = end.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {
                 Ok(d) => self.text.push_str(&String::from_utf8_lossy(&d)),
-                Err(_) => panic!("timeout/closed waiting for {needle:?}; got: {:?}", self.text),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("timeout waiting for {needle:?}; got: {:?}", self.text),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("output closed while waiting for {needle:?}; got: {:?}", self.text)
+                }
             }
         }
     }
@@ -255,9 +281,21 @@ impl PtyProc {
         let (tx, rx) = channel();
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                    break;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    // A signal interrupting the read is not the end of the output.
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        // EIO once the program in the PTY is gone; anything else is worth seeing.
+                        let _ = tx.send(format!("[pty reader stopped: {e}]").into_bytes());
+                        break;
+                    }
                 }
             }
         });

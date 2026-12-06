@@ -395,3 +395,30 @@ fn remote_on_for_turns_itself_off() {
     assert!(String::from_utf8_lossy(&env.rt(&["remote"]).stdout).contains("remote access: off"));
     assert!(client::request(&env.paths, proto::LIST, "").is_err(), "no daemon was needed");
 }
+
+#[test]
+fn the_page_is_told_when_claude_needs_you() {
+    let env = TestEnv::new("remote-claude");
+    let mut mac = Conn::attach(&env, env.req(true, "", 24, 80));
+    mac.send("echo ready-$((1+1)); sleep 60\n");
+    mac.wait_for("ready-2");
+    let remote = Remote::on(&env, &[]);
+    let (mut ws, _) = remote.pair("Phone");
+    let first = ws.expect("sessions"); // pushed right after pairing, without asking
+    assert!(first.contains("\"claude\":null"), "{first}");
+
+    let out = env.rt_with(
+        &["hook"],
+        r#"{"hook_event_name":"PermissionRequest","cwd":"/w","permission_mode":"auto","tool_name":"Bash","tool_input":{"command":"rm -rf build"}}"#,
+        &[("RT_SESSION", "1")],
+    );
+    assert!(out.status.success());
+    let start = Instant::now();
+    let pushed = ws.expect("sessions");
+    assert!(start.elapsed() < std::time::Duration::from_secs(3), "pushed within the second");
+    assert!(pushed.contains("\"state\":\"needs\"") && pushed.contains("\"activity\":\"Bash: rm -rf build\""), "{pushed}");
+    assert!(pushed.contains("\"mode\":\"auto\""), "{pushed}");
+    mac.send("\x03");
+    mac.send("exit\n");
+    mac.out.wait_closed();
+}

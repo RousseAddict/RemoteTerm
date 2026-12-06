@@ -50,6 +50,8 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(180);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const PING_EVERY: Duration = Duration::from_secs(25);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a connected page's session list is refreshed (sent only when it changed).
+const PUSH_EVERY: Duration = Duration::from_secs(1);
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -639,6 +641,8 @@ struct Conn {
     generation: Arc<AtomicU64>,
     attached: Option<Attached>,
     device: Option<String>,
+    /// False once the connection is closing (stops its helper threads).
+    alive: Arc<AtomicBool>,
 }
 
 fn websocket(ctx: &Arc<Ctx>, mut reader: BufReader<TcpStream>, w: TcpStream, peer: SocketAddr) -> io::Result<()> {
@@ -664,6 +668,7 @@ fn websocket(ctx: &Arc<Ctx>, mut reader: BufReader<TcpStream>, w: TcpStream, pee
         generation: Arc::new(AtomicU64::new(0)),
         attached: None,
         device: None,
+        alive: alive.clone(),
     };
     let result = c.run(&mut reader);
     alive.store(false, Ordering::SeqCst);
@@ -800,41 +805,34 @@ impl Conn {
         self.ctx.write_state();
         log!("device '{name}' connected from {}", self.peer);
         let host = bonjour_name().unwrap_or_default();
-        self.send(&format!(r#"{{"t":"ready","device":{},"host":{}}}"#, json_str(&name), json_str(host.trim_end_matches(".local"))))?;
+        self.send(&format!(
+            r#"{{"t":"ready","device":{},"host":{},"now":{}}}"#,
+            json_str(&name),
+            json_str(host.trim_end_matches(".local")),
+            now()
+        ))?;
         self.device = Some(name);
+        // Push the session list (with Claude states) whenever it changes, so the page shows
+        // "needs you" within a second without polling.
+        let (ctx, out, alive) = (self.ctx.clone(), self.out.clone(), self.alive.clone());
+        thread::spawn(move || {
+            let mut last = String::new();
+            while alive.load(Ordering::SeqCst) {
+                let json = sessions_json(&ctx.paths);
+                if json != last {
+                    if ws::write_text(&mut *lock(&out), &json).is_err() {
+                        break;
+                    }
+                    last = json;
+                }
+                thread::sleep(PUSH_EVERY);
+            }
+        });
         Ok(())
     }
 
     fn sessions_json(&self) -> String {
-        let reply = client::request(&self.ctx.paths, proto::LIST, "").unwrap_or_default();
-        let home = std::env::var("HOME").unwrap_or_default();
-        let n = |v: Option<&&str>| v.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let items: Vec<String> = reply
-            .lines()
-            .filter_map(|l| l.strip_prefix("session\t"))
-            .map(|l| l.split('\t').collect::<Vec<_>>())
-            .filter(|f| f.len() >= 7)
-            .map(|f| {
-                let (cols, rows) = f[3].split_once('x').unwrap_or(("0", "0"));
-                let cwd = match f[5].strip_prefix(&home) {
-                    Some(rest) if !home.is_empty() => format!("~{rest}"),
-                    _ => f[5].to_string(),
-                };
-                format!(
-                    r#"{{"id":{},"name":{},"windows":{},"remote":{},"cols":{},"rows":{},"running":{},"cwd":{},"age":{}}}"#,
-                    n(f.first()),
-                    json_str(f[1]),
-                    n(f.get(2)),
-                    n(f.get(7)),
-                    n(Some(&cols)),
-                    n(Some(&rows)),
-                    json_str(f[4]),
-                    json_str(&cwd),
-                    n(f.get(6))
-                )
-            })
-            .collect();
-        format!(r#"{{"t":"sessions","list":[{}]}}"#, items.join(","))
+        sessions_json(&self.ctx.paths)
     }
 
     fn attach(&mut self, create: bool, target: &str, rows: u16, cols: u16) -> io::Result<()> {
@@ -894,6 +892,54 @@ impl Conn {
         }
     }
 }
+
+/// The session list as the page's JSON `sessions` message (Claude state included). Times are
+/// Unix timestamps (the `ready` message gives the Mac's clock), so the message only changes when
+/// something actually changed.
+fn sessions_json(paths: &Paths) -> String {
+    let reply = client::request(paths, proto::LIST, "").unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let n = |v: Option<&&str>| v.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let items: Vec<String> = reply
+        .lines()
+        .filter_map(|l| l.strip_prefix("session\t"))
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .filter(|f| f.len() >= 7)
+        .map(|f| {
+            let (cols, rows) = f[3].split_once('x').unwrap_or(("0", "0"));
+            let cwd = match f[5].strip_prefix(&home) {
+                Some(rest) if !home.is_empty() => format!("~{rest}"),
+                _ => f[5].to_string(),
+            };
+            let claude = match f.get(8).copied().unwrap_or("") {
+                "" => "null".to_string(),
+                state => format!(
+                    r#"{{"state":{},"since":{},"activity":{},"detail":{},"mode":{}}}"#,
+                    json_str(state),
+                    n(f.get(9)),
+                    json_str(f.get(10).copied().unwrap_or("")),
+                    json_str(f.get(11).copied().unwrap_or("")),
+                    json_str(f.get(12).copied().unwrap_or(""))
+                ),
+            };
+            format!(
+                r#"{{"id":{},"name":{},"windows":{},"remote":{},"cols":{},"rows":{},"running":{},"cwd":{},"created":{},"claude":{}}}"#,
+                n(f.first()),
+                json_str(f[1]),
+                n(f.get(2)),
+                n(f.get(7)),
+                n(Some(&cols)),
+                n(Some(&rows)),
+                json_str(f[4]),
+                json_str(&cwd),
+                n(f.get(13)),
+                claude
+            )
+        })
+        .collect();
+    format!(r#"{{"t":"sessions","list":[{}]}}"#, items.join(","))
+}
+
 
 /// Session → page: output as binary frames, size and exit as JSON.
 fn forward(mut sock: UnixStream, out: Arc<Mutex<TcpStream>>, generation: Arc<AtomicU64>, mine: u64, id: u32) {

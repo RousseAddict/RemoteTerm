@@ -74,6 +74,12 @@ main { flex: 1; min-height: 0; position: relative; }
 .session .prog { font-weight: 600; font-size: 17px; }
 .session .prog.idle { color: var(--muted); font-weight: 500; }
 .session .id { margin-left: auto; color: var(--muted); font-size: 13px; }
+.session .what { margin-top: 4px; font-size: 14px; color: var(--text); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; word-break: break-word; }
+.session.st-needs { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn) inset; }
+.badge { display: inline-block; margin-left: 4px; padding: 1px 8px; border-radius: 999px; font-size: 12.5px; font-weight: 600; vertical-align: 2px; background: var(--raise); color: var(--muted); }
+.badge.needs { background: var(--warn); color: #1b1300; }
+.badge.working { background: #1f3a66; color: #cfe0ff; }
+.badge.done { background: #173d24; color: #b6f0c4; }
 .session .cwd { font-family: Menlo, ui-monospace, monospace; font-size: 12.5px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session .meta { font-size: 13px; color: var(--muted); margin-top: 4px; }
 .actions { padding: 16px 12px calc(16px + env(safe-area-inset-bottom)); }
@@ -126,3 +132,24 @@ main { flex: 1; min-height: 0; position: relative; }
   position: absolute; left: 50%; bottom: calc(110px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 20;
   max-width: 90%; background: var(--raise); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; box-shadow: 0 6px 24px #0008;
 }
+
+/* Alert banner (under the header) */
+#banner {
+  flex: none; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%;
+  border: 0; border-bottom: 1px solid var(--line); padding: 8px 12px; text-align: left;
+}
+#banner.needs { background: var(--warn); color: #1b1300; }
+#banner.done { background: #173d24; color: #e6ffe9; }
+#banner-title { font-weight: 700; font-size: 14px; }
+#banner-text { font-size: 13px; opacity: .9; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Approval bar (in a session, when Claude asks) */
+#approve { flex: none; background: #2a2210; border-top: 2px solid var(--warn); padding: 8px 8px 6px; }
+#approve-what { font-size: 13px; color: #ffe2a8; margin: 0 2px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#approve-options { display: flex; flex-wrap: wrap; gap: 6px; }
+#approve-options button {
+  flex: 1 1 auto; min-height: 40px; max-width: 100%; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--raise); font-size: 14px; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#approve-options button.yes { background: var(--ok); border-color: var(--ok); color: #04210c; font-weight: 600; }
+#approve-options button.esc { flex: 0 0 auto; }

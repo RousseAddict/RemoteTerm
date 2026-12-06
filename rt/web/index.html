@@ -23,6 +23,8 @@
     <button id="menu-btn" class="icon" aria-label="Menu">⋯</button>
   </header>
 
+  <button id="banner" hidden><span id="banner-title"></span><span id="banner-text"></span></button>
+
   <main>
     <section id="view-pair" class="view" hidden>
       <div class="card">
@@ -56,6 +58,10 @@
     </section>
   </main>
 
+  <div id="approve" hidden role="group" aria-label="Claude is asking">
+    <div id="approve-what"></div>
+    <div id="approve-options"></div>
+  </div>
   <div id="compose" hidden>
     <textarea id="compose-text" rows="1" placeholder="Type, dictate or paste…" aria-label="Text to send"></textarea>
     <button id="compose-send" class="primary" aria-label="Send with Enter">Send</button>

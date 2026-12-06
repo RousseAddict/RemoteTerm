@@ -1,4 +1,4 @@
-# rt — local core (M1) + Wi-Fi remote access (M2)
+# rt — local core (M1), Wi-Fi remote access (M2), Claude Code states (M3)
 
 A small background daemon owns your shell sessions. Terminal windows are just screens attached
 to it, so sessions survive closing a window, and a phone or a browser on the same Wi-Fi can attach
@@ -41,7 +41,7 @@ daemon, and new windows fall back to a plain shell (with a message) until it exi
 | `rt status` | Local toggle, daemon, sessions, remote access |
 | `rt enable` / `rt disable` | New windows inside rt / plain shells (existing sessions keep running) |
 
-Inside a session, `$RT_SESSION` holds its id (Claude Code hooks will use it in M3).
+Inside a session, `$RT_SESSION` holds its id (Claude Code's hooks use it to report to the right session).
 
 ## Remote access from the iPhone (same Wi-Fi)
 
@@ -90,6 +90,36 @@ tricks can't reach it. The server is a separate process (`rt remote serve`): the
 the network. While remote access is on, the Mac doesn't idle-sleep (`caffeinate -i`; closing the lid still
 sleeps it). Encryption and access from anywhere come in M4.
 
+## Claude Code: see and answer from the phone (M3)
+
+```sh
+rt claude install      # once: adds rt's hook to ~/.claude/settings.json (backup: settings.json.rt-backup)
+```
+
+Every Claude started afterwards inside an rt session reports what it's doing:
+
+| State | Meaning | On the phone |
+|---|---|---|
+| **needs you** | Waiting for a permission, a question, or a plan approval | Amber card first in the list, banner + sound, `(1)` in the tab title |
+| **working** | Busy with your request | Current action, e.g. `Bash: npm test`, `Edit: src/app.ts` |
+| **done** | Finished its turn, waiting for your next prompt | Its last reply; banner + sound |
+| **ready** | Started, nothing asked yet | |
+
+- Tap the banner or the card: the session opens with an **approval bar** whose buttons are the options of
+  Claude's own dialog (`1 · Yes`, `2 · Yes, and…`, `3 · No`, `Esc`), read from the screen.
+- `rt ls` has a CLAUDE column (`NEEDS YOU 12s`, `working 2m`, `done 5m`); `rt status` says whether the hooks are installed.
+- The list updates by itself within a second (the server pushes changes). Alerts only work while the page is
+  open; lock-screen notifications come with HTTPS in M4.
+- The hook (`rt hook`) prints nothing and always succeeds quickly; outside rt sessions or when rt isn't running
+  it does nothing, so Claude behaves exactly as before. It sends rt only a summary (tool + file/command,
+  prompt and reply snippets), never file contents or tool output, and nothing leaves the Mac except to your
+  paired devices.
+- Hooks don't report everything (answering **No** with Esc, an interrupted turn, Claude killed): a few seconds
+  after the last event rt double-checks Claude's screen (its choice menu `❯ 1.`, its "esc to interrupt" status)
+  and corrects the state.
+- `rt claude uninstall` removes exactly what install added. Claude sessions started before `install`, or running
+  under a daemon started before this version, don't report until restarted.
+
 ## Behaviour
 
 - **Closing a window**: if the shell is idle at its prompt, the session ends (like a normal window). If a
@@ -102,6 +132,10 @@ sleeps it). Encryption and access from anywhere come in M4.
   no sessions are left.
 - The daemon keeps each terminal at its size: macOS's bash 3.2 sometimes writes back a stale size right after
   a resize; rt notices within 0.3 s and restores it.
+- **If your shell is macOS's old bash 3.2** (`/bin/bash`, `/bin/sh`): it can crash when the window is resized
+  while it is busy (a bash bug: its resize handler isn't signal-safe; Terminal.app can trigger it too). rt
+  resizes more often (a phone coming to the front or going to the background), so prefer zsh (the macOS default)
+  or a recent bash. zsh, Claude Code and other programs aren't affected.
 
 ## Off switch / uninstall
 
@@ -124,15 +158,19 @@ Everything lives in `~/.rt` (override with `RT_DIR`, which must stay short: Unix
 | 20 sessions, same | ~7 MB |
 | Remote server (only while on) | ~1 MB, one thread per connected page |
 
-Binary: ~1.3 MB (the web page and xterm.js are built in). Rust dependencies: `libc`, `vt100` (+ `vte`,
+Binary: ~1.4 MB (the web page and xterm.js are built in). `rt hook` takes a few milliseconds per Claude event. Rust dependencies: `libc`, `vt100` (+ `vte`,
 `memchr`, `arrayvec`, `itoa`, `unicode-width`), `qrcodegen`; front end: xterm.js 6.0.0 + fit addon, vendored in
 `web/vendor/` (see its README). All security-reviewed on 2026-12-05.
 
 ## Development
 
 - `RT_WEB_DIR=$PWD/web rt remote serve --port 7690` serves the page from disk (edit and reload, no rebuild).
-- `cargo test` runs 25 tests (≈30 s): unit tests (SHA-1/base64/WebSocket framing, host names, pairing codes,
-  QR), 9 end-to-end tests of the local core (real PTYs, resize, idle/busy window close, snapshots, lagging
-  client), and 5 end-to-end tests of remote access (on/off and port closed, the page and its headers, DNS
-  rebinding refused, origin check, pairing incl. 5-wrong-codes lockout, a phone-like WebSocket client attaching,
-  typing, resizing, going to the background, `forget` disconnecting it, a session started from the phone, auto-off).
+- `cargo test` runs 38 tests (≈40 s; sessions use `/bin/dash`, see below): 19 unit tests (SHA-1/base64/WebSocket framing, JSON, host names, pairing
+  codes, QR, hook summaries, choice-menu detection, settings install/uninstall), 9 end-to-end tests of the local
+  core (real PTYs, resize, idle/busy window close, snapshots, lagging client), 4 of the Claude support (hook
+  events → states, screen double-check, `rt hook` silent and harmless, `rt claude install/uninstall`), and 6 of
+  remote access (on/off and port closed, the page and its headers, DNS rebinding refused, origin check, pairing
+  incl. lockout, a phone-like client attaching, typing, resizing, background, `forget`, a session started from
+  the phone, auto-off, Claude states pushed to the page).
+- The tests run sessions with `/bin/dash`, not `/bin/sh` (bash 3.2 on macOS): bash crashed about once in 30 full
+  runs when a test resized its window right after a command (crash reports in `~/Library/Logs/DiagnosticReports/`).

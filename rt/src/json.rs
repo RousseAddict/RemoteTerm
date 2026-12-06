@@ -42,6 +42,25 @@ impl Value {
         self.get(key).and_then(Value::as_str).unwrap_or("")
     }
 
+    /// On one line, no spaces (for embedding in other messages).
+    pub fn to_compact(&self) -> String {
+        let mut out = String::new();
+        write_compact(self, &mut out);
+        out
+    }
+
+    /// Shorten every string longer than `max` characters (ending it with "…").
+    pub fn cap_strings(&mut self, max: usize) {
+        match self {
+            Value::Str(s) if s.chars().count() > max => {
+                *s = s.chars().take(max).collect::<String>() + "…";
+            }
+            Value::Arr(items) => items.iter_mut().for_each(|v| v.cap_strings(max)),
+            Value::Obj(items) => items.iter_mut().for_each(|(_, v)| v.cap_strings(max)),
+            _ => {}
+        }
+    }
+
     /// Pretty-printed with two-space indentation (the style Claude Code writes).
     pub fn to_pretty(&self) -> String {
         let mut out = String::new();
@@ -67,6 +86,34 @@ pub fn quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn write_compact(v: &Value, out: &mut String) {
+    match v {
+        Value::Arr(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_compact(item, out);
+            }
+            out.push(']');
+        }
+        Value::Obj(items) => {
+            out.push('{');
+            for (i, (k, item)) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&quote(k));
+                out.push(':');
+                write_compact(item, out);
+            }
+            out.push('}');
+        }
+        other => write_value(other, 0, out),
+    }
 }
 
 fn write_value(v: &Value, indent: usize, out: &mut String) {
@@ -330,6 +377,15 @@ mod tests {
         }
         let deep = "[".repeat(200) + &"]".repeat(200);
         assert!(parse(&deep).is_err(), "depth limit");
+    }
+
+    #[test]
+    fn compact_and_capped() {
+        let mut v = parse(r#"{"a": [1, "xyz"], "b": {"c": "hello world"}}"#).unwrap();
+        assert_eq!(v.to_compact(), r#"{"a":[1,"xyz"],"b":{"c":"hello world"}}"#);
+        v.cap_strings(5);
+        assert_eq!(v.to_compact(), r#"{"a":[1,"xyz"],"b":{"c":"hello…"}}"#);
+        assert_eq!(parse(&v.to_compact()).unwrap(), v);
     }
 
     #[test]

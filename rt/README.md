@@ -11,7 +11,8 @@ Terminal.app's.
 cd rt
 cargo build --release
 ./target/release/rt install        # copies the binary to ~/.rt/bin/rt (nothing else changes)
-~/.rt/bin/rt enable                # local toggle on (only matters once a profile runs `rt shell`)
+ln -s ~/.rt/bin/rt /usr/local/bin/rt   # optional: type `rt` anywhere (follows future installs)
+rt enable                          # local toggle on (only matters once a profile runs `rt shell`)
 ```
 
 Upgrading from an older `rt` whose daemon is still running: a new protocol version is refused by the old
@@ -51,6 +52,11 @@ Off by default. When off, **no network port is open**.
 rt remote on --for 2h     # or without --for: stays on until `rt remote off`
 ```
 
+While it's on, `rt remote on --for 1h` or `rt remote on --no-limit` only changes the time limit (devices stay
+connected). From the phone: the `⋯` menu shows when it ends, with **+1 h** and **No limit** (or **Turn off in 1 h**
+when there is no limit), and a banner offers the same buttons once less than 10 minutes are left. When the time is
+up, the page says so.
+
 It prints the address (`http://<your-mac>.local:7681`) and a **QR code** (about 30 lines tall: make the window
 tall enough to show all of it). The first time, scan it with the
 iPhone's Camera app: Safari opens the page and the phone is paired (the code works once, for 10 minutes).
@@ -59,7 +65,7 @@ From then on, just open the address (bookmark it, or *Share > Add to Home Screen
 
 | Command | What it does |
 |---|---|
-| `rt remote on [--for 30m\|2h\|1h30m]` | Start the server (Wi-Fi only) and show a pairing QR code |
+| `rt remote on [--for 30m\|2h\|1h30m \| --no-limit]` | Start the server (Wi-Fi only) and show a pairing QR code; if it's already on, only change the time limit |
 | `rt remote off` | Close the port and disconnect every device. Sessions keep running |
 | `rt remote pair` | New one-time pairing code + QR code |
 | `rt remote devices` / `rt remote forget N\|all` | List paired devices / unpair one (disconnected right away) |
@@ -76,7 +82,7 @@ From then on, just open the address (bookmark it, or *Share > Add to Home Screen
 - **Compose** button (pencil): a normal text box (autocorrect, dictation, paste). **Send** types the text then
   Enter, which is the comfortable way to write prompts to Claude.
 - Swipe on the terminal to scroll back (in full-screen apps like vim, a swipe sends arrow keys).
-- `⋯` menu: text size, forget this device.
+- `⋯` menu: remote access time limit (+1 h, no limit), text size, forget this device.
 
 **Screen size**: while the page is in front, the session uses the smallest screen (so the Mac window may
 show a narrower session). When the phone locks or you switch app, the Mac gets its full size back. Closing the
@@ -93,7 +99,7 @@ sleeps it). Encryption and access from anywhere come in M4.
 ## Claude Code: see and answer from the phone (M3)
 
 ```sh
-rt claude install      # once: adds rt's hook to ~/.claude/settings.json (backup: settings.json.rt-backup)
+rt claude install      # once: adds rt's hook to ~/.claude/settings.json (your original kept as settings.json.rt-backup)
 ```
 
 Every Claude started afterwards inside an rt session reports what it's doing:
@@ -105,15 +111,28 @@ Every Claude started afterwards inside an rt session reports what it's doing:
 | **done** | Finished its turn, waiting for your next prompt | Its last reply; banner + sound |
 | **ready** | Started, nothing asked yet | |
 
-- Tap the banner or the card: the session opens with an **approval bar** whose buttons are the options of
-  Claude's own dialog (`1 · Yes`, `2 · Yes, and…`, `3 · No`, `Esc`), read from the screen.
+- **Agents home**: Claude sessions sorted by attention (needs you → errors → new results → working → ready), each
+  with its typed state (*permission*, *question*, *plan to approve*, *error*), one line saying exactly what it does
+  or asks, and "quiet 2m" when a working Claude has printed nothing for a while. Plain terminals are listed after.
+- **Tap an agent → peek sheet**, to act without opening its terminal: the full request (the exact command, the
+  file and a mini diff, the question or the plan), Claude's own options as buttons (`1 · Yes`, `2 · Yes, and…`,
+  `3 · No`, `Esc`), a reply box with quick replies (your own too: type, then ＋), **Stop** (Esc) and the
+  permission mode (tap to cycle, like Shift+Tab). "✓ Claude received it" confirms a message arrived.
+  Long-press an agent (or *Open terminal*) for the full terminal, which has the same answer bar.
+- Answers are guarded: the server reads Claude's menu from the screen and types your choice only if that same
+  menu is still showing (a late tap never answers a newer question). Commands that delete or overwrite (`rm -rf`,
+  force-push, `curl | sh`…) need a second tap.
+- Alerts skip the agent you're looking at, and stay quiet while you're typing on the Mac (last minute). "Done"
+  only pings for turns longer than 30 s.
+- Everything a device does (answers, messages, stops, mode changes) is logged in `~/.rt/audit.log`.
 - `rt ls` has a CLAUDE column (`NEEDS YOU 12s`, `working 2m`, `done 5m`); `rt status` says whether the hooks are installed.
 - The list updates by itself within a second (the server pushes changes). Alerts only work while the page is
   open; lock-screen notifications come with HTTPS in M4.
 - The hook (`rt hook`) prints nothing and always succeeds quickly; outside rt sessions or when rt isn't running
-  it does nothing, so Claude behaves exactly as before. It sends rt only a summary (tool + file/command,
-  prompt and reply snippets), never file contents or tool output, and nothing leaves the Mac except to your
-  paired devices.
+  it does nothing, so Claude behaves exactly as before. It sends rt a summary (tool + file/command, prompt and
+  reply snippets) and, **only while Claude waits for you**, the full pending request (the command, or the edit's
+  text, long strings capped) so you can see what you approve. Never tool output. Nothing leaves the Mac except
+  to your paired devices, and the request is dropped as soon as it's answered.
 - Hooks don't report everything (answering **No** with Esc, an interrupted turn, Claude killed): a few seconds
   after the last event rt double-checks Claude's screen (its choice menu `❯ 1.`, its "esc to interrupt" status)
   and corrects the state.
@@ -165,12 +184,13 @@ Binary: ~1.4 MB (the web page and xterm.js are built in). `rt hook` takes a few 
 ## Development
 
 - `RT_WEB_DIR=$PWD/web rt remote serve --port 7690` serves the page from disk (edit and reload, no rebuild).
-- `cargo test` runs 38 tests (≈40 s; sessions use `/bin/dash`, see below): 19 unit tests (SHA-1/base64/WebSocket framing, JSON, host names, pairing
-  codes, QR, hook summaries, choice-menu detection, settings install/uninstall), 9 end-to-end tests of the local
-  core (real PTYs, resize, idle/busy window close, snapshots, lagging client), 4 of the Claude support (hook
-  events → states, screen double-check, `rt hook` silent and harmless, `rt claude install/uninstall`), and 6 of
+- `cargo test` runs 45 tests (≈40 s; sessions use `/bin/dash`, see below): 19 unit tests (SHA-1/base64/WebSocket framing, JSON, host names, pairing
+  codes, QR, hook summaries, choice-menu detection, settings install/uninstall), 10 end-to-end tests of the local
+  core (real PTYs, resize, idle/busy window close, snapshots, lagging client, `rt ls | head` ends quietly), 4 of the Claude support (hook
+  events → states, screen double-check, `rt hook` silent and harmless, `rt claude install/uninstall`), and 8 of
   remote access (on/off and port closed, the page and its headers, DNS rebinding refused, origin check, pairing
   incl. lockout, a phone-like client attaching, typing, resizing, background, `forget`, a session started from
-  the phone, auto-off, Claude states pushed to the page).
+  the phone, auto-off, changing the time limit from the phone and the Mac, Claude states pushed to the page,
+  answering and talking to Claude from the page).
 - The tests run sessions with `/bin/dash`, not `/bin/sh` (bash 3.2 on macOS): bash crashed about once in 30 full
   runs when a test resized its window right after a command (crash reports in `~/Library/Logs/DiagnosticReports/`).

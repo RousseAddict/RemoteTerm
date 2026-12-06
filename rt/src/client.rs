@@ -20,7 +20,16 @@ pub fn other(msg: impl Into<String>) -> io::Error {
 }
 
 pub fn connect(paths: &Paths) -> io::Result<UnixStream> {
-    UnixStream::connect(paths.socket())
+    let sock = UnixStream::connect(paths.socket())?;
+    // Writing to a daemon that went away must be an error, not a SIGPIPE (some commands restore
+    // the default SIGPIPE so that `rt ls | head` ends quietly).
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let on: libc::c_int = 1;
+        libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&on as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+    }
+    Ok(sock)
 }
 
 /// Connect to the daemon, starting it (as `<exe> daemon`) if it isn't running.

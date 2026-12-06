@@ -71,6 +71,10 @@ impl Paths {
     pub fn remote_until(&self) -> PathBuf {
         self.dir.join("remote.until")
     }
+    /// What paired devices did: answers, messages, stops (one line each).
+    pub fn audit_log(&self) -> PathBuf {
+        self.dir.join("audit.log")
+    }
     pub fn is_enabled(&self) -> bool {
         self.enabled_flag().exists()
     }

@@ -208,3 +208,11 @@ fn a_lagging_client_is_resynced_with_a_snapshot() {
     a.send("exit\n");
     a.out.wait_closed();
 }
+
+#[test]
+fn printing_commands_end_quietly_when_the_reader_goes_away() {
+    // `true` exits at once, so rt's output hits a closed pipe (like `rt ls | head`).
+    let out = Command::new("/bin/sh").arg("-c").arg(format!("{{ sleep 0.3; '{BIN}' help; }} | true")).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "no panic on a broken pipe: {err}");
+}

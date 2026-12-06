@@ -3,17 +3,26 @@
 mod common;
 
 use common::*;
+use rt::json;
 use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The Claude fields of a session in `LIST`: state, since, activity, detail, mode.
+/// The Claude object of a session in `LIST` (JSON), as [state, since, activity, detail, mode].
+fn claude_json(env: &TestEnv, id: &str) -> Option<json::Value> {
+    let line = env.sessions().into_iter().find(|l| l.split('\t').nth(1) == Some(id))?;
+    json::parse(line.split('\t').nth(9)?).ok()
+}
+
 fn claude_of(env: &TestEnv, id: &str) -> Vec<String> {
-    env.sessions()
-        .into_iter()
-        .find(|l| l.split('\t').nth(1) == Some(id))
-        .map(|l| l.split('\t').skip(9).take(5).map(String::from).collect())
-        .unwrap_or_default()
+    match claude_json(env, id) {
+        Some(c) => ["state", "since", "activity", "detail", "mode"].iter().map(|k| match c.get(k) {
+            Some(json::Value::Num(n)) => n.clone(),
+            Some(v) => v.as_str().unwrap_or("").to_string(),
+            None => String::new(),
+        }).collect(),
+        None => Vec::new(),
+    }
 }
 
 fn state_of(env: &TestEnv, id: &str) -> String {
@@ -68,6 +77,12 @@ fn hook_events_drive_the_claude_state() {
     );
     let c = claude_of(&env, "1");
     assert_eq!((c[0].as_str(), c[2].as_str()), ("needs", "Write: one.txt"));
+    // The full pending request travels (to show it on the phone), with its type.
+    let full = claude_json(&env, "1").unwrap();
+    assert_eq!(full.str_of("need"), "permission");
+    assert_eq!(full.str_of("tool"), "Write");
+    assert_eq!(full.get("request").map(|r| r.str_of("file_path")), Some("/w/one.txt"));
+    assert_eq!(full.str_of("cwd"), "/w");
     let ls = String::from_utf8_lossy(&env.rt(&["ls"]).stdout).into_owned();
     assert!(ls.contains("NEEDS YOU"), "{ls}");
 
@@ -77,9 +92,16 @@ fn hook_events_drive_the_claude_state() {
 
     hook(&env, "1", r#"{"hook_event_name":"PostToolUse","tool_name":"Write","tool_input":{"file_path":"/w/one.txt"}}"#);
     assert_eq!(state_of(&env, "1"), "working");
+    let full = claude_json(&env, "1").unwrap();
+    assert_eq!((full.str_of("need"), full.get("request")), ("", Some(&json::Value::Null)), "answered: request gone");
     hook(&env, "1", r#"{"hook_event_name":"Stop","last_assistant_message":"I created one.txt."}"#);
     let c = claude_of(&env, "1");
     assert_eq!((c[0].as_str(), c[3].as_str()), ("done", "I created one.txt."));
+
+    hook(&env, "1", r#"{"hook_event_name":"StopFailure","error":"rate_limit"}"#);
+    let full = claude_json(&env, "1").unwrap();
+    assert_eq!((full.str_of("state"), full.str_of("error")), ("error", "rate_limit"));
+    assert!(String::from_utf8_lossy(&env.rt(&["ls"]).stdout).contains("ERROR"));
 
     hook(&env, "1", r#"{"hook_event_name":"SessionEnd","reason":"prompt_input_exit"}"#);
     assert_eq!(state_of(&env, "1"), "");
@@ -108,6 +130,7 @@ fn a_turn_interrupted_without_hooks_settles_to_idle() {
     hook(&env, "1", r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which DB?"}]}}"#);
     let c = claude_of(&env, "1");
     assert_eq!((c[0].as_str(), c[2].as_str()), ("needs", "AskUserQuestion: Which DB?"));
+    assert_eq!(claude_json(&env, "1").unwrap().str_of("need"), "question");
     a.send("\x03");
     a.send("exit\n");
     a.out.wait_closed();
@@ -123,17 +146,32 @@ fn claude_install_and_uninstall_edit_only_rts_hooks() {
 
     let out = env.rt(&["claude", "install"]);
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(out.status.success() && text.contains("Added rt's hook to 9 events"), "{text}");
+    assert!(out.status.success() && text.contains("Added rt's hook to 10 events"), "{text}");
     let installed = fs::read_to_string(&settings).unwrap();
     assert!(installed.contains("\"PermissionRequest\"") && installed.contains(" hook\""), "{installed}");
     assert!(installed.contains("\"model\": \"opus\"") && installed.contains("Bash(ls:*)"), "other settings kept");
     assert_eq!(fs::read_to_string(settings.with_file_name("settings.json.rt-backup")).unwrap(), original);
     assert!(String::from_utf8_lossy(&env.rt(&["claude", "install"]).stdout).contains("already"));
-    assert!(String::from_utf8_lossy(&env.rt(&["claude", "status"]).stdout).contains("9/9"));
+    assert!(String::from_utf8_lossy(&env.rt(&["claude", "status"]).stdout).contains("10/10"));
     assert!(String::from_utf8_lossy(&env.rt(&["status"]).stdout).contains("claude hooks      : installed"));
 
     let out = env.rt(&["claude", "uninstall"]);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Removed 9"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Removed 10"));
     let after = fs::read_to_string(&settings).unwrap();
     assert!(!after.contains("hooks") && after.contains("\"model\": \"opus\"") && after.contains("Bash(ls:*)"), "{after}");
+}
+
+#[test]
+fn typing_in_a_terminal_window_marks_someone_at_the_mac() {
+    let env = TestEnv::new("hook-presence");
+    let mut a = Conn::attach(&env, env.req(true, "", 24, 80));
+    let daemon_line = |env: &TestEnv| rt::client::request(&env.paths, rt::proto::LIST, "").unwrap().lines().next().unwrap().to_string();
+    assert_eq!(daemon_line(&env).split('\t').nth(3), Some("0"), "nobody typed yet");
+    a.send("echo hi-$((1+1))\n");
+    a.wait_for("hi-2");
+    let t: u64 = daemon_line(&env).split('\t').nth(3).unwrap().parse().unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(now - t < 5, "last keystroke on the Mac is recent");
+    a.send("exit\n");
+    a.out.wait_closed();
 }

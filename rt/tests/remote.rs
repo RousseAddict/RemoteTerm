@@ -192,6 +192,12 @@ impl Ws {
         }
     }
 
+    /// Send a command that must fail; returns the error message.
+    fn expect_error(&mut self, command: &str) -> String {
+        self.text(command);
+        self.expect("error")
+    }
+
     /// Wait until the terminal output contains `needle`; JSON messages are returned.
     fn wait_output(&mut self, needle: &str) -> Vec<String> {
         let mut json = Vec::new();
@@ -396,6 +402,60 @@ fn remote_on_for_turns_itself_off() {
     assert!(client::request(&env.paths, proto::LIST, "").is_err(), "no daemon was needed");
 }
 
+/// A number field (or null) from a flat JSON message.
+fn num_field(json: &str, name: &str) -> Option<u64> {
+    let key = format!("\"{name}\":");
+    let start = json.find(&key).unwrap_or_else(|| panic!("no {name} in {json}")) + key.len();
+    json[start..].split([',', '}']).next().unwrap().parse().ok()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+#[test]
+fn the_time_limit_can_be_changed_while_on() {
+    let env = TestEnv::new("remote-time");
+    let remote = Remote::on(&env, &["--for", "1h"]);
+    let (mut ws, _) = remote.pair("Phone");
+    let until = num_field(&ws.expect("sessions"), "until").expect("the page is told the auto-off time");
+    assert!(until.abs_diff(unix_now() + 3600) <= 2, "{until}");
+
+    // From the phone: one more hour, on top of what was left.
+    ws.text("time add 3600");
+    assert_eq!(num_field(&ws.expect("time"), "until"), Some(until + 3600));
+    assert_eq!(num_field(&ws.expect("sessions"), "until"), Some(until + 3600), "pushed to every page");
+    assert!(ws.expect_error("time add 5").contains("Usage"));
+    // No limit, then a limit again (counted from now).
+    ws.text("time none");
+    assert_eq!(num_field(&ws.expect("time"), "until"), None);
+    assert!(!env.paths.remote_until().exists());
+    assert!(!String::from_utf8_lossy(&env.rt(&["remote"]).stdout).contains("until"));
+    ws.text("time add 3600");
+    assert!(num_field(&ws.expect("time"), "until").unwrap().abs_diff(unix_now() + 3600) <= 2);
+    let audit = fs::read_to_string(env.paths.audit_log()).unwrap();
+    assert!(audit.contains("Phone\t-\tremote-time\tno time limit"), "{audit}");
+
+    // From the Mac, while on: only the limit changes, the phone stays connected and is told.
+    let pushed_until = |ws: &mut Ws, ok: &dyn Fn(Option<u64>) -> bool| {
+        let end = Instant::now() + TIMEOUT;
+        while !ok(num_field(&ws.expect("sessions"), "until")) {
+            assert!(Instant::now() < end, "time limit never pushed");
+        }
+    };
+    let out = env.rt(&["remote", "on", "--no-limit"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Remote access is already ON (no time limit"));
+    assert!(!env.paths.remote_until().exists());
+    pushed_until(&mut ws, &|u| u.is_none());
+    let out = env.rt(&["remote", "on", "--for", "2h"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("already ON until"));
+    pushed_until(&mut ws, &|u| u.is_some_and(|t| t.abs_diff(unix_now() + 7200) <= 2));
+    let out = env.rt(&["remote", "on", "--for", "1h", "--no-limit"]);
+    assert_eq!(out.status.code(), Some(2));
+    ws.text("list");
+    ws.expect("sessions");
+}
+
 #[test]
 fn the_page_is_told_when_claude_needs_you() {
     let env = TestEnv::new("remote-claude");
@@ -419,6 +479,56 @@ fn the_page_is_told_when_claude_needs_you() {
     assert!(pushed.contains("\"state\":\"needs\"") && pushed.contains("\"activity\":\"Bash: rm -rf build\""), "{pushed}");
     assert!(pushed.contains("\"mode\":\"auto\""), "{pushed}");
     mac.send("\x03");
+    mac.send("exit\n");
+    mac.out.wait_closed();
+}
+
+#[test]
+fn a_device_answers_and_talks_to_claude_without_opening_the_terminal() {
+    let env = TestEnv::new("remote-answer");
+    let mut mac = Conn::attach(&env, env.req(true, "", 24, 80));
+    // Stand-in for Claude asking: its menu on screen, then `cat` echoing whatever is typed.
+    mac.send("printf 'Do you want to proceed?\\n \\342\\235\\257 1. Yes\\n   2. No\\n'; cat\n");
+    mac.wait_for("2. No");
+    let out = env.rt_with(
+        &["hook"],
+        r#"{"hook_event_name":"PermissionRequest","cwd":"/w","tool_name":"Bash","tool_input":{"command":"rm -rf build"}}"#,
+        &[("RT_SESSION", "1")],
+    );
+    assert!(out.status.success());
+    let remote = Remote::on(&env, &[]);
+    let (mut ws, _) = remote.pair("Phone");
+    let mut list = ws.expect("sessions");
+    let end = Instant::now() + TIMEOUT;
+    while !list.contains("\"menu\":{") {
+        assert!(Instant::now() < end, "menu never pushed: {list}");
+        list = ws.expect("sessions");
+    }
+    assert!(list.contains(r#""options":[["1","Yes"],["2","No"]]"#), "{list}");
+    assert!(list.contains(r#""request":{"command":"rm -rf build"}"#) && list.contains(r#""need":"permission""#), "{list}");
+    let sig = field(&list, "sig");
+
+    // A tap made for another menu is refused and types nothing.
+    ws.text("answer 1 0000000000000000 1");
+    let err = ws.expect("error");
+    assert!(err.contains("question changed"), "{err}");
+    // The right one types the option's key.
+    ws.text(&format!("answer 1 {sig} 1"));
+    assert!(ws.expect("answered").contains("1. Yes"));
+    env.wait_until("key typed", || String::from_utf8_lossy(&env.rt(&["screen", "1"]).stdout).lines().any(|l| l.trim() == "1"));
+
+    // A message typed as the user: text, then Enter as a separate keystroke.
+    ws.text("say 1 hello from the phone");
+    assert!(ws.expect("said").contains("\"at\":"));
+    // (the "1" typed above is still on that line: `cat` echoes the whole line back)
+    mac.wait_for("1hello from the phone\r\n1hello from the phone");
+    ws.text("stop 1");
+    ws.expect("stopped");
+
+    let audit = fs::read_to_string(env.paths.audit_log()).unwrap();
+    assert!(audit.contains("\tPhone\t1\tanswer\t1. Yes"), "{audit}");
+    assert!(audit.contains("\tsay\thello from the phone") && audit.contains("\tstop\t"), "{audit}");
+    mac.send("\x03"); // end `cat`
     mac.send("exit\n");
     mac.out.wait_closed();
 }

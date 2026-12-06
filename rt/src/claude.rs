@@ -20,6 +20,7 @@ use std::time::Duration;
 /// The hook events rt listens to (all exist in Claude Code 2.1, checked in its binary).
 pub const EVENTS: &[&str] = &[
     "SessionStart",
+    "StopFailure",
     "UserPromptSubmit",
     "PreToolUse",
     "PermissionRequest",
@@ -33,6 +34,10 @@ pub const EVENTS: &[&str] = &[
 const HOOK_TIMEOUT: &str = "5";
 /// Tools that stop and wait for the user even without a permission prompt.
 pub const ASKING_TOOLS: &[&str] = &["AskUserQuestion", "ExitPlanMode"];
+/// Longest string kept in a request shown on the phone (a Write's content, an Edit's text…).
+const REQUEST_STRING_MAX: usize = 8000;
+/// Largest request sent at all; beyond that only the summary is shown.
+const REQUEST_MAX: usize = 64 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // rt hook
@@ -72,6 +77,19 @@ pub fn event_from_json(target: &str, v: &Value) -> HookEvent {
         "Stop" => v.str_of("last_assistant_message"),
         _ => "",
     };
+    let tool = v.str_of("tool_name");
+    // The full request is only needed when Claude waits for the user about it.
+    let waits = event == "PermissionRequest" || (event == "PreToolUse" && ASKING_TOOLS.contains(&tool));
+    let request = match (waits, v.get("tool_input")) {
+        (true, Some(input)) => {
+            let mut input = input.clone();
+            input.cap_strings(REQUEST_STRING_MAX);
+            let text = input.to_compact();
+            if text.len() <= REQUEST_MAX { text } else { String::new() }
+        }
+        _ => String::new(),
+    };
+    let error = ["error", "error_type", "reason", "message"].iter().map(|k| v.str_of(k)).find(|s| !s.is_empty()).unwrap_or("");
     HookEvent {
         target: target.to_string(),
         event: event.to_string(),
@@ -79,6 +97,15 @@ pub fn event_from_json(target: &str, v: &Value) -> HookEvent {
         activity,
         detail: snippet(detail, 300),
         mode: v.str_of("permission_mode").to_string(),
+        cwd: v.str_of("cwd").to_string(),
+        transcript: v.str_of("transcript_path").to_string(),
+        tool: tool.to_string(),
+        request,
+        background: match v.get("background_tasks") {
+            Some(Value::Arr(tasks)) => tasks.len() as u32,
+            _ => 0,
+        },
+        error: if event == "StopFailure" { snippet(error, 200) } else { String::new() },
     }
 }
 
@@ -136,6 +163,79 @@ pub fn shows_choice_menu(screen: &str) -> bool {
 /// True if Claude's status line says it is busy ("… esc to interrupt").
 pub fn shows_busy(screen: &str) -> bool {
     screen.contains("to interrupt")
+}
+
+/// One of Claude's choice menus as shown on screen: the options and a signature of them. An
+/// answer carries the signature it was made for, and is typed only if the same menu is still
+/// on screen (a late tap must never answer a newer question).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Menu {
+    pub options: Vec<(String, String)>,
+    pub sig: String,
+}
+
+fn parse_option(t: &str) -> Option<(String, String)> {
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() > 2 {
+        return None;
+    }
+    let label = t[digits.len()..].strip_prefix(". ")?.trim();
+    (!label.is_empty()).then(|| (digits, label.to_string()))
+}
+
+/// The last choice menu on screen (needs the "❯" highlight), wrapped option lines joined.
+pub fn choice_menu(screen: &str) -> Option<Menu> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let mut opts: Vec<(String, String)> = Vec::new();
+    let mut marked = false;
+    let mut in_run = false;
+    for line in &lines[lines.len().saturating_sub(25)..] {
+        let t = line.trim_start().trim_start_matches(['│', '|']).trim_start().trim_end_matches(['│', '|']).trim_end();
+        let (selected, rest) = match t.strip_prefix('❯') {
+            Some(r) => (true, r.trim_start()),
+            None => (false, t),
+        };
+        if let Some((key, label)) = parse_option(rest) {
+            if key == "1" {
+                opts.clear();
+                marked = false;
+            }
+            marked |= selected;
+            opts.push((key, label));
+            in_run = true;
+        } else if in_run && !t.is_empty() && line.starts_with("     ") && !t.starts_with("Esc") {
+            if let Some(last) = opts.last_mut() {
+                last.1.push(' ');
+                last.1.push_str(t);
+            }
+        } else {
+            in_run = false;
+        }
+    }
+    if !marked || opts.is_empty() {
+        return None;
+    }
+    // FNV-1a over the options: cheap and stable.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for (k, l) in &opts {
+        for b in k.bytes().chain([b':']).chain(l.bytes()).chain([b'\n']) {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    Some(Menu { options: opts, sig: format!("{h:016x}") })
+}
+
+/// The permission mode shown in Claude's status line ("manual mode", "auto mode",
+/// "accept edits", "plan mode", "bypass permissions"), if visible.
+pub fn screen_mode(screen: &str) -> Option<String> {
+    screen.lines().rev().take(6).find_map(|l| {
+        let t = l.trim();
+        let end = t.find(" on")?;
+        let head = &t[..end];
+        let phrase: String = head.trim_start_matches(|c: char| !c.is_ascii_alphabetic()).to_string();
+        let ok = ["mode", "edits", "permissions"].iter().any(|w| phrase.ends_with(w));
+        (ok && phrase.len() < 30).then_some(phrase)
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -242,8 +342,9 @@ fn read_settings(path: &Path) -> io::Result<(Value, Option<String>)> {
     }
 }
 
-/// Write the new settings safely: check it reads back identically, back up the old file next to
-/// it (`settings.json.rt-backup`), keep its permissions, replace atomically.
+/// Write the new settings safely: check it reads back identically, keep a backup of the file as
+/// it was before rt's first change (`settings.json.rt-backup`), keep its permissions, replace
+/// atomically.
 fn write_settings(path: &Path, v: &Value, original: Option<&str>) -> io::Result<()> {
     let text = v.to_pretty() + "\n";
     if json::parse(&text).as_ref() != Ok(v) {
@@ -253,8 +354,12 @@ fn write_settings(path: &Path, v: &Value, original: Option<&str>) -> io::Result<
         fs::create_dir_all(dir)?;
     }
     let mode = fs::metadata(path).map(|m| m.permissions().mode()).unwrap_or(0o644);
-    if let Some(orig) = original {
-        fs::write(path.with_file_name("settings.json.rt-backup"), orig)?;
+    // The backup is the file as it was before rt first touched it: never overwritten.
+    let backup = path.with_file_name("settings.json.rt-backup");
+    if let Some(orig) = original
+        && !backup.exists()
+    {
+        fs::write(&backup, orig)?;
     }
     let tmp = path.with_file_name("settings.json.rt-tmp");
     fs::write(&tmp, &text)?;
@@ -304,13 +409,46 @@ mod tests {
     #[test]
     fn hook_payload_to_event() {
         let v = json::parse(
-            r#"{"hook_event_name":"PermissionRequest","cwd":"/p","permission_mode":"default",
-                "tool_name":"Write","tool_input":{"file_path":"/p/one.txt","content":"secret"}}"#,
+            r#"{"hook_event_name":"PostToolUse","cwd":"/p","permission_mode":"default",
+                "tool_name":"Write","tool_input":{"file_path":"/p/one.txt","content":"secret"},"tool_response":{"x":"output"}}"#,
         )
         .unwrap();
         let ev = event_from_json("3", &v);
-        assert_eq!((ev.target.as_str(), ev.event.as_str(), ev.activity.as_str(), ev.mode.as_str()), ("3", "PermissionRequest", "Write: one.txt", "default"));
-        assert!(!format!("{ev:?}").contains("secret"), "file contents never leave the hook");
+        assert_eq!((ev.target.as_str(), ev.event.as_str(), ev.activity.as_str(), ev.mode.as_str()), ("3", "PostToolUse", "Write: one.txt", "default"));
+        let dbg = format!("{ev:?}");
+        assert!(!dbg.contains("secret") && !dbg.contains("output"), "contents and tool output never leave the hook outside a pending request");
+    }
+
+    #[test]
+    fn menus_from_the_real_dialog() {
+        // As drawn by Claude Code 2.1.322 at 100 columns.
+        let screen = " Do you want to create six.txt?\n ❯ 1. Yes\n   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this\n      session (shift+tab)\n   3. No\n\n Esc to cancel · Tab to amend\n";
+        let m = choice_menu(screen).unwrap();
+        assert_eq!(m.options.len(), 3);
+        assert_eq!(m.options[0], ("1".to_string(), "Yes".to_string()));
+        assert!(m.options[1].1.ends_with("for this session (shift+tab)"), "{:?}", m.options[1]);
+        assert_eq!(m.options[2].1, "No");
+        let other = choice_menu(&screen.replace("six.txt", "seven.txt")).unwrap();
+        assert_eq!(m.sig, other.sig, "same options, same signature");
+        let changed = choice_menu(&screen.replace("3. No", "3. No, stop")).unwrap();
+        assert_ne!(m.sig, changed.sig);
+        assert!(choice_menu("1. Install\n2. Test\n❯ Create a file\n").is_none());
+        assert_eq!(screen_mode("──────\n  ⏸ manual mode on · ? for shortcuts\n").as_deref(), Some("manual mode"));
+        assert_eq!(screen_mode("  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents").as_deref(), Some("auto mode"));
+        assert_eq!(screen_mode("  ⏵⏵ accept edits on (shift+tab to cycle)").as_deref(), Some("accept edits"));
+        assert_eq!(screen_mode("plain shell $ echo turn it on"), None);
+    }
+
+    #[test]
+    fn requests_travel_only_when_claude_waits() {
+        let perm = json::parse(r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf build"}}"#).unwrap();
+        assert_eq!(event_from_json("1", &perm).request, r#"{"command":"rm -rf build"}"#);
+        let pre = json::parse(r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#).unwrap();
+        assert_eq!(event_from_json("1", &pre).request, "", "ordinary tool calls stay summarised");
+        let ask = json::parse(r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[]}}"#).unwrap();
+        assert!(!event_from_json("1", &ask).request.is_empty());
+        let fail = json::parse(r#"{"hook_event_name":"StopFailure","error":"rate_limit"}"#).unwrap();
+        assert_eq!(event_from_json("1", &fail).error, "rate_limit");
     }
 
     #[test]
@@ -356,6 +494,10 @@ mod tests {
         assert_eq!(after.get("x"), Some(&Value::Arr(vec![Value::Num("1".into()), Value::Num("2.50".into())])));
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "permissions kept");
         assert!(fs::read_to_string(dir.join("settings.json.rt-backup")).unwrap().contains("opus"));
+        assert_eq!(uninstall(&path).unwrap(), EVENTS.len());
+        install(&path, "/r/rt hook").unwrap();
+        let backup = fs::read_to_string(dir.join("settings.json.rt-backup")).unwrap();
+        assert!(!backup.contains("rt hook"), "the backup stays the pre-rt file: {backup}");
         assert_eq!(uninstall(&path).unwrap(), EVENTS.len());
         assert_eq!(status(&path).unwrap().len(), 0);
         let restored = json::parse(&fs::read_to_string(&path).unwrap()).unwrap();

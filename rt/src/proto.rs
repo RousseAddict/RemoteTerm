@@ -237,18 +237,40 @@ pub struct HookEvent {
     pub detail: String,
     /// `permission_mode` (default, acceptEdits, plan, auto…).
     pub mode: String,
+    /// Claude's working directory.
+    pub cwd: String,
+    /// `transcript_path` (for the activity view).
+    pub transcript: String,
+    /// `tool_name`.
+    pub tool: String,
+    /// The pending request's full `tool_input` as compact JSON (permission requests, questions,
+    /// plans only), long strings capped. Shown on paired devices so approving is informed.
+    pub request: String,
+    /// Background tasks still running at `Stop` (Claude is done but not idle).
+    pub background: u32,
+    /// `StopFailure`: what went wrong (rate limit, API error…).
+    pub error: String,
 }
 
 impl HookEvent {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::default();
         e.u16(VERSION).str(&self.target).str(&self.event).str(&self.kind).str(&self.activity).str(&self.detail).str(&self.mode);
+        e.str(&self.cwd).str(&self.transcript).str(&self.tool).str(&self.request).u32(self.background).str(&self.error);
         e.0
     }
 
     pub fn decode(p: &[u8]) -> io::Result<Self> {
         let mut d = Dec::new(p);
         d.version()?;
-        Ok(HookEvent { target: d.str()?, event: d.str()?, kind: d.str()?, activity: d.str()?, detail: d.str()?, mode: d.str()? })
+        let mut ev = HookEvent { target: d.str()?, event: d.str()?, kind: d.str()?, activity: d.str()?, detail: d.str()?, mode: d.str()?, ..Default::default() };
+        // Fields added later are optional, so an older `rt hook` still talks to a newer daemon.
+        ev.cwd = d.str().unwrap_or_default();
+        ev.transcript = d.str().unwrap_or_default();
+        ev.tool = d.str().unwrap_or_default();
+        ev.request = d.str().unwrap_or_default();
+        ev.background = d.u32().unwrap_or(0);
+        ev.error = d.str().unwrap_or_default();
+        Ok(ev)
     }
 }

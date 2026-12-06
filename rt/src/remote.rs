@@ -11,7 +11,10 @@
 //!   other websites and DNS-rebinding tricks can't reach it.
 //! - Plain HTTP: traffic is not encrypted on the Wi-Fi. Home network only (docs/PLAN.md §6).
 //! - While on, it keeps the Mac from idle-sleeping (`caffeinate -i`, ends with the server).
-use crate::client;
+//! - Optional auto-off time (`--for 2h`) in `remote.until`: the server exits when it's reached.
+//!   It can be changed while on, from the Mac (`rt remote on --for/--no-limit`) or from a paired
+//!   device (`time add SECS`, `time none`).
+use crate::{claude, client};
 use crate::paths::Paths;
 use crate::proto::{self, AttachReq, ClientKind, Dec};
 use crate::ws::{self, Message, json_str};
@@ -36,6 +39,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_PORT: u16 = 7681;
 /// A pairing code is valid for 10 minutes and for one device.
 pub const PAIR_TTL_SECS: u64 = 600;
+/// Longest time a device can add to the auto-off time at once.
+const MAX_TIME_ADD: u64 = 24 * 3600;
 /// Wrong codes allowed before the current code is cancelled.
 const PAIR_MAX_FAILURES: u32 = 5;
 /// Pairing codes avoid look-alike characters (0/O, 1/I/L, U).
@@ -356,8 +361,23 @@ fn read_state(paths: &Paths) -> Option<State> {
         port: get("port")?.parse().ok()?,
         started: get("started").and_then(|v| v.parse().ok()).unwrap_or(0),
         connected: get("connected").and_then(|v| v.parse().ok()).unwrap_or(0),
-        until: fs::read_to_string(paths.remote_until()).ok().and_then(|v| v.trim().parse().ok()),
+        until: read_until(paths),
     })
+}
+
+/// The auto-off time (Unix time), if there is one.
+fn read_until(paths: &Paths) -> Option<u64> {
+    fs::read_to_string(paths.remote_until()).ok().and_then(|v| v.trim().parse().ok())
+}
+
+/// What `rt remote on` does with the auto-off time.
+pub enum TimeLimit {
+    /// Keep the current one (none if remote access was off).
+    Keep,
+    /// Turn off at this Unix time.
+    At(u64),
+    /// Stay on until `rt remote off`.
+    Never,
 }
 
 /// The running server's state, or None if remote access is off.
@@ -366,15 +386,15 @@ pub fn status(paths: &Paths) -> Option<State> {
 }
 
 /// Turn remote access on: start `rt remote serve` in the background (if not already running)
-/// and wait until it listens. `until` sets or replaces the auto-off time. Returns true if it
-/// was already on.
-pub fn start(paths: &Paths, exe: &Path, port: u16, until: Option<u64>) -> io::Result<bool> {
+/// and wait until it listens. If it's already on, only the time limit changes (devices stay
+/// connected). Returns true if it was already on.
+pub fn start(paths: &Paths, exe: &Path, port: u16, limit: TimeLimit) -> io::Result<bool> {
     paths.ensure()?;
     let running = is_running(paths);
-    match until {
-        Some(t) => write_private(&paths.remote_until(), &format!("{t}\n"))?,
-        None if !running => remove_if_exists(&paths.remote_until()),
-        None => {}
+    match limit {
+        TimeLimit::At(t) => write_private(&paths.remote_until(), &format!("{t}\n"))?,
+        TimeLimit::Keep if running => {}
+        TimeLimit::Keep | TimeLimit::Never => remove_if_exists(&paths.remote_until()),
     }
     if running {
         return Ok(true);
@@ -535,8 +555,7 @@ fn keep_awake() {
 fn watchdog(ctx: Arc<Ctx>) {
     loop {
         thread::sleep(Duration::from_secs(1));
-        let until = fs::read_to_string(ctx.paths.remote_until()).ok().and_then(|v| v.trim().parse::<u64>().ok());
-        if until.is_some_and(|t| now() >= t) {
+        if read_until(&ctx.paths).is_some_and(|t| now() >= t) {
             log!("remote access: time is up, turning off");
             for p in [ctx.paths.remote_state(), ctx.paths.remote_until(), ctx.paths.remote_pair()] {
                 remove_if_exists(&p);
@@ -749,6 +768,33 @@ impl Conn {
                 self.detach();
                 Ok(())
             }
+            // Acting on a session without opening its terminal (agent page).
+            "answer" => {
+                let id = words.next().unwrap_or("").to_string();
+                let sig = words.next().unwrap_or("").to_string();
+                let key = words.next().unwrap_or("").to_string();
+                self.answer(&id, &sig, &key)
+            }
+            "say" => {
+                // `say ID TEXT…`: the text keeps its spaces and newlines.
+                let rest = line.splitn(3, ' ').collect::<Vec<_>>();
+                let (id, text) = (rest.get(1).copied().unwrap_or(""), rest.get(2).copied().unwrap_or(""));
+                self.say(id, text)
+            }
+            "stop" => {
+                let id = words.next().unwrap_or("").to_string();
+                self.keys(&id, b"\x1b", "stop", r#"{"t":"stopped"}"#)
+            }
+            "mode" => {
+                let id = words.next().unwrap_or("").to_string();
+                self.keys(&id, b"\x1b[Z", "mode", r#"{"t":"mode_changed"}"#)
+            }
+            // The auto-off time: `time add SECS` (from now if there is none), `time none`.
+            "time" => match (words.next(), words.next().and_then(|v| v.parse::<u64>().ok())) {
+                (Some("add"), Some(secs)) if (60..=MAX_TIME_ADD).contains(&secs) => self.set_time(Some(secs)),
+                (Some("none"), _) => self.set_time(None),
+                _ => self.send_error("Usage: time add SECS (60 to 86400) | time none"),
+            },
             _ => self.send_error(&format!("unknown command '{cmd}'")),
         }
     }
@@ -835,6 +881,100 @@ impl Conn {
         sessions_json(&self.ctx.paths)
     }
 
+    /// One line per action taken from a device, in `~/.rt/audit.log` (private).
+    fn audit(&self, session: &str, action: &str, detail: &str) {
+        let line = format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            local_time(now(), "%Y-%m-%d %H:%M:%S"),
+            self.device.as_deref().unwrap_or("?"),
+            session,
+            action,
+            claude::snippet(detail, 300)
+        );
+        let file = OpenOptions::new().create(true).append(true).mode(0o600).open(self.ctx.paths.audit_log());
+        if let Ok(mut f) = file {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    fn type_into(&self, id: &str, data: &[u8]) -> io::Result<()> {
+        client::request_raw(&self.ctx.paths, proto::SEND, &proto::send_request(id, data)).map(|_| ())
+    }
+
+    /// Answer Claude's menu: only if the menu on screen is still the one the device saw.
+    fn answer(&mut self, id: &str, sig: &str, key: &str) -> io::Result<()> {
+        let screen = client::request(&self.ctx.paths, proto::SCREEN, id).unwrap_or_default();
+        let Some(menu) = claude::choice_menu(&screen) else {
+            return self.send_error("Claude isn't asking anything right now.");
+        };
+        if menu.sig != sig {
+            return self.send_error("This question changed on the Mac: look again.");
+        }
+        let (data, label): (&[u8], String) = match key {
+            "esc" => (b"\x1b", "Esc".into()),
+            k => match menu.options.iter().find(|(o, _)| o == k) {
+                Some((o, l)) => (o.as_bytes(), format!("{o}. {l}")),
+                None => return self.send_error("That option isn't in the menu."),
+            },
+        };
+        match self.type_into(id, data) {
+            Ok(()) => {
+                self.audit(id, "answer", &label);
+                self.send(&format!(r#"{{"t":"answered","id":{},"label":{}}}"#, json_str(id), json_str(&label)))
+            }
+            Err(e) => self.send_error(&e.to_string()),
+        }
+    }
+
+    /// Type a message as the user: text first (bracketed paste if it has several lines), then
+    /// Enter as a separate keystroke, as Claude Code expects.
+    fn say(&mut self, id: &str, text: &str) -> io::Result<()> {
+        let text = text.replace("\r\n", "\n");
+        if text.trim().is_empty() {
+            return self.send_error("Nothing to send.");
+        }
+        let body = if text.contains('\n') { format!("\x1b[200~{text}\x1b[201~") } else { text.clone() };
+        if let Err(e) = self.type_into(id, body.as_bytes()) {
+            return self.send_error(&e.to_string());
+        }
+        thread::sleep(Duration::from_millis(150));
+        if let Err(e) = self.type_into(id, b"\r") {
+            return self.send_error(&e.to_string());
+        }
+        self.audit(id, "say", &text);
+        self.send(&format!(r#"{{"t":"said","id":{},"at":{}}}"#, json_str(id), now()))
+    }
+
+    /// Push the auto-off time back by `add` seconds, or remove it (`None`).
+    fn set_time(&mut self, add: Option<u64>) -> io::Result<()> {
+        let paths = &self.ctx.paths;
+        let until = match add {
+            Some(secs) => {
+                let t = read_until(paths).unwrap_or(0).max(now()) + secs;
+                write_private(&paths.remote_until(), &format!("{t}\n"))?;
+                Some(t)
+            }
+            None => {
+                remove_if_exists(&paths.remote_until());
+                None
+            }
+        };
+        let detail = until.map(|t| format!("until {}", local_time(t, "%H:%M"))).unwrap_or_else(|| "no time limit".into());
+        log!("device '{}' changed the time limit: {detail}", self.device.as_deref().unwrap_or("?"));
+        self.audit("-", "remote-time", &detail);
+        self.send(&format!(r#"{{"t":"time","until":{}}}"#, until.map(|t| t.to_string()).unwrap_or_else(|| "null".into())))
+    }
+
+    fn keys(&mut self, id: &str, data: &[u8], action: &str, reply: &str) -> io::Result<()> {
+        match self.type_into(id, data) {
+            Ok(()) => {
+                self.audit(id, action, "");
+                self.send(reply)
+            }
+            Err(e) => self.send_error(&e.to_string()),
+        }
+    }
+
     fn attach(&mut self, create: bool, target: &str, rows: u16, cols: u16) -> io::Result<()> {
         self.detach();
         let paths = &self.ctx.paths;
@@ -893,13 +1033,17 @@ impl Conn {
     }
 }
 
-/// The session list as the page's JSON `sessions` message (Claude state included). Times are
-/// Unix timestamps (the `ready` message gives the Mac's clock), so the message only changes when
-/// something actually changed.
+/// The session list as the page's JSON `sessions` message. Claude sessions get what their
+/// screen shows (the choice menu Claude is waiting on, the permission mode). Times are Unix
+/// timestamps (the `ready` message gives the Mac's clock), and the stall time only appears after
+/// a minute of silence, so the message only changes when something actually changed. `until`
+/// is the auto-off time of remote access (null: no limit).
 fn sessions_json(paths: &Paths) -> String {
     let reply = client::request(paths, proto::LIST, "").unwrap_or_default();
     let home = std::env::var("HOME").unwrap_or_default();
     let n = |v: Option<&&str>| v.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let mac_input = reply.lines().next().and_then(|l| l.split('\t').nth(3)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let now = now();
     let items: Vec<String> = reply
         .lines()
         .filter_map(|l| l.strip_prefix("session\t"))
@@ -911,19 +1055,25 @@ fn sessions_json(paths: &Paths) -> String {
                 Some(rest) if !home.is_empty() => format!("~{rest}"),
                 _ => f[5].to_string(),
             };
-            let claude = match f.get(8).copied().unwrap_or("") {
-                "" => "null".to_string(),
-                state => format!(
-                    r#"{{"state":{},"since":{},"activity":{},"detail":{},"mode":{}}}"#,
-                    json_str(state),
-                    n(f.get(9)),
-                    json_str(f.get(10).copied().unwrap_or("")),
-                    json_str(f.get(11).copied().unwrap_or("")),
-                    json_str(f.get(12).copied().unwrap_or(""))
-                ),
+            let last_output = n(f.get(10));
+            let quiet = if last_output > 0 && now.saturating_sub(last_output) >= 60 { last_output } else { 0 };
+            let claude = match f.get(8).copied().filter(|j| j.starts_with('{') && j.ends_with('}')) {
+                None => "null".to_string(),
+                Some(j) => {
+                    let screen = client::request(paths, proto::SCREEN, f[0]).unwrap_or_default();
+                    let menu = match claude::choice_menu(&screen).filter(|_| j.contains(r#""state":"needs""#)) {
+                        Some(m) => {
+                            let opts: Vec<String> = m.options.iter().map(|(k, l)| format!("[{},{}]", json_str(k), json_str(l))).collect();
+                            format!(r#"{{"sig":{},"options":[{}]}}"#, json_str(&m.sig), opts.join(","))
+                        }
+                        None => "null".to_string(),
+                    };
+                    let mode = claude::screen_mode(&screen).map(|m| json_str(&m)).unwrap_or_else(|| "null".into());
+                    format!(r#"{},"menu":{menu},"screen_mode":{mode}}}"#, &j[..j.len() - 1])
+                }
             };
             format!(
-                r#"{{"id":{},"name":{},"windows":{},"remote":{},"cols":{},"rows":{},"running":{},"cwd":{},"created":{},"claude":{}}}"#,
+                r#"{{"id":{},"name":{},"windows":{},"remote":{},"cols":{},"rows":{},"running":{},"cwd":{},"created":{},"quiet":{},"claude":{}}}"#,
                 n(f.first()),
                 json_str(f[1]),
                 n(f.get(2)),
@@ -932,14 +1082,15 @@ fn sessions_json(paths: &Paths) -> String {
                 n(Some(&rows)),
                 json_str(f[4]),
                 json_str(&cwd),
-                n(f.get(13)),
+                n(f.get(9)),
+                quiet,
                 claude
             )
         })
         .collect();
-    format!(r#"{{"t":"sessions","list":[{}]}}"#, items.join(","))
+    let until = read_until(paths).map(|t| t.to_string()).unwrap_or_else(|| "null".into());
+    format!(r#"{{"t":"sessions","mac_input":{mac_input},"until":{until},"list":[{}]}}"#, items.join(","))
 }
-
 
 /// Session → page: output as binary frames, size and exit as JSON.
 fn forward(mut sock: UnixStream, out: Arc<Mutex<TcpStream>>, generation: Arc<AtomicU64>, mine: u64, id: u32) {

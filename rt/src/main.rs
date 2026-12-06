@@ -28,7 +28,9 @@ Claude Code (session states on the phone: working / needs you / done):
   rt hook               (called by Claude Code's hooks; does nothing outside rt)
 
 Remote access (phone/browser on the same Wi-Fi; off by default):
-  rt remote on [--for 2h] [--port N]   Open http://<mac>.local:7681 and show a pairing QR code
+  rt remote on [--for 2h | --no-limit] [--port N]
+                        Open http://<mac>.local:7681 and show a pairing QR code; when it's
+                        already on, only changes the time limit (devices stay connected)
   rt remote off         Close the port and disconnect every device (sessions keep running)
   rt remote pair        New one-time pairing code + QR code (valid 10 min, one device)
   rt remote devices     List paired devices
@@ -46,6 +48,9 @@ fn main() {
     let paths = Paths::from_env();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
     let rest = &args[args.len().min(1)..];
+    if quiet_on_broken_pipe(cmd, rest) {
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     let code = match cmd {
         "shell" => cmd_shell(&paths),
         "new" => cmd_new(&paths, rest),
@@ -84,8 +89,24 @@ fn main() {
     exit(code);
 }
 
+/// Commands that just print end quietly when their reader goes away (`rt ls | head`), like other
+/// Unix tools; Rust ignores SIGPIPE by default, which turns that into a panic. The long-running
+/// parts (daemon, remote server, terminal client, Claude hook) keep ignoring it: a client that
+/// disconnects must never kill them.
+fn quiet_on_broken_pipe(cmd: &str, rest: &[String]) -> bool {
+    match cmd {
+        "daemon" | "shell" | "new" | "attach" | "a" | "hook" => false,
+        "remote" => rest.first().map(String::as_str) != Some("serve"),
+        _ => true,
+    }
+}
+
 fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rt"))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn inside_session() -> Option<String> {
@@ -209,14 +230,20 @@ fn cmd_ls(paths: &Paths) -> i32 {
             _ => "-".to_string(),
         };
         let age = human_age(f[6].parse().unwrap_or(0));
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let since = human_age(now.saturating_sub(f.get(9).and_then(|s| s.parse().ok()).unwrap_or(now)));
-        let claude = match f.get(8).copied().unwrap_or("") {
-            "" => "-".to_string(),
-            "needs" => format!("NEEDS YOU {since}"),
-            "working" => format!("working {since}"),
-            "done" => format!("done {since}"),
-            other => other.to_string(),
+        let now = unix_now();
+        let claude = match f.get(8).and_then(|j| rt::json::parse(j).ok()) {
+            None => "-".to_string(),
+            Some(c) => {
+                let since = c.get("since").and_then(|v| if let rt::json::Value::Num(n) = v { n.parse::<u64>().ok() } else { None }).unwrap_or(now);
+                let since = human_age(now.saturating_sub(since));
+                match c.str_of("state") {
+                    "needs" => format!("NEEDS YOU {since}"),
+                    "working" => format!("working {since}"),
+                    "done" => format!("done {since}"),
+                    "error" => format!("ERROR {since}"),
+                    other => other.to_string(),
+                }
+            }
         };
         println!("{:<4} {:<12} {:<9} {:<7} {:<8} {:<10} {:<6} {:<14} {}", f[0], f[1], windows, remote, f[3], f[4], age, claude, cwd);
     }
@@ -520,17 +547,23 @@ fn remote_on(paths: &Paths, args: &[String]) -> i32 {
         Ok(p) => p,
         Err(code) => return code,
     };
-    let until = match args.iter().position(|a| a == "--for") {
-        None => None,
+    let no_limit = args.iter().any(|a| a == "--no-limit");
+    let limit = match args.iter().position(|a| a == "--for") {
+        Some(_) if no_limit => {
+            eprintln!("rt: use either --for or --no-limit");
+            return 2;
+        }
+        None if no_limit => remote::TimeLimit::Never,
+        None => remote::TimeLimit::Keep,
         Some(i) => match args.get(i + 1).and_then(|d| remote::parse_duration(d)) {
-            Some(secs) => Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) + secs),
+            Some(secs) => remote::TimeLimit::At(unix_now() + secs),
             None => {
                 eprintln!("rt: --for needs a duration like 30m, 2h or 1h30m");
                 return 2;
             }
         },
     };
-    let already = match remote::start(paths, &exe(), port, until) {
+    let already = match remote::start(paths, &exe(), port, limit) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("rt: could not turn remote access on: {e}");
@@ -601,10 +634,11 @@ fn cmd_claude(paths: &Paths, args: &[String]) -> i32 {
                     0
                 }
                 Ok(added) => {
-                    println!("Added rt's hook to {} events in {}:", added.len(), settings.display());
+                    let n = added.len();
+                    println!("Added rt's hook to {n} event{} in {}:", if n == 1 { "" } else { "s" }, settings.display());
                     println!("  {}", added.join(", "));
                     println!("  command: {command}  (timeout 5 s; does nothing outside rt sessions)");
-                    println!("Previous file saved as {}.", settings.with_file_name("settings.json.rt-backup").display());
+                    println!("Your file from before rt is kept as {}.", settings.with_file_name("settings.json.rt-backup").display());
                     println!("Claude sessions started from now on report their state; running ones may need a restart.");
                     0
                 }

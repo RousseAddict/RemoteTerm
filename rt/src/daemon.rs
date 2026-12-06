@@ -13,7 +13,7 @@
 //! - The daemon exits by itself when no sessions are left.
 use crate::paths::Paths;
 use crate::proto::{self, AttachReq, ClientKind, Dec, Enc};
-use crate::{claude, lock, pty, term};
+use crate::{claude, json, lock, pty, term};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -42,6 +42,9 @@ const CLAUDE_SETTLE: Duration = Duration::from_secs(3);
 
 struct Daemon {
     sessions: Mutex<BTreeMap<u32, Arc<Session>>>,
+    /// Unix time of the last keystroke from a terminal window (0 = none yet): someone is at
+    /// the Mac, so the phone doesn't need to alert.
+    last_local_input: AtomicU64,
     next_session: AtomicU32,
     next_client: AtomicU64,
     connections: AtomicUsize,
@@ -58,6 +61,8 @@ struct Session {
     writer: Mutex<File>,
     exit_code: Mutex<Option<i32>>,
     inner: Mutex<Inner>,
+    /// Unix time in milliseconds of the session's last output (a quiet "working" Claude may be stuck).
+    last_output: AtomicU64,
     /// What Claude Code is doing in this session, from its hooks (M3). None = no Claude here.
     /// Lock order: `claude` before `inner`, never the reverse.
     claude: Mutex<Option<Claude>>,
@@ -65,11 +70,15 @@ struct Session {
 
 /// Claude Code's state in a session, as reported by `rt hook`.
 struct Claude {
-    /// "idle" (ready, nothing asked yet), "working", "needs" (waiting for the user: permission,
-    /// question, plan approval) or "done" (finished its turn, waiting for the next prompt).
+    /// "idle" (ready, nothing asked yet), "working", "needs" (waiting for the user), "done"
+    /// (finished its turn, waiting for the next prompt) or "error" (the turn failed: rate limit…).
     state: &'static str,
+    /// What "needs" waits for: "permission", "question" or "plan".
+    need: &'static str,
     /// When `state` last changed.
     since: SystemTime,
+    /// When the current turn started (last prompt).
+    turn: SystemTime,
     last_event: Instant,
     /// Current or last tool call, e.g. "Bash: npm test".
     activity: String,
@@ -77,6 +86,14 @@ struct Claude {
     detail: String,
     /// Permission mode (default, acceptEdits, plan, auto…).
     mode: String,
+    /// Tool of the pending request, and its full input as compact JSON (needs only).
+    tool: String,
+    request: String,
+    cwd: String,
+    transcript: String,
+    /// Background tasks still running when the turn ended.
+    background: u32,
+    error: String,
 }
 
 impl Claude {
@@ -85,6 +102,31 @@ impl Claude {
             self.state = state;
             self.since = SystemTime::now();
         }
+        if state != "needs" {
+            self.need = "";
+            self.request.clear();
+        }
+    }
+
+    fn to_json(&self) -> String {
+        // The request was produced by `rt hook`; re-parse it so only valid JSON is passed on.
+        let request = json::parse(&self.request).map(|v| v.to_compact()).unwrap_or_else(|_| "null".into());
+        format!(
+            r#"{{"state":{},"need":{},"since":{},"turn":{},"activity":{},"detail":{},"mode":{},"tool":{},"request":{},"cwd":{},"transcript":{},"background":{},"error":{}}}"#,
+            json::quote(self.state),
+            json::quote(self.need),
+            unix(self.since),
+            unix(self.turn),
+            json::quote(&self.activity),
+            json::quote(&self.detail),
+            json::quote(&self.mode),
+            json::quote(&self.tool),
+            request,
+            json::quote(&self.cwd),
+            json::quote(&self.transcript),
+            self.background,
+            json::quote(&self.error)
+        )
     }
 }
 
@@ -95,41 +137,62 @@ fn on_hook(sess: &Session, ev: &proto::HookEvent) {
         *slot = None;
         return;
     }
+    let now = SystemTime::now();
     let c = slot.get_or_insert_with(|| Claude {
         state: "idle",
-        since: SystemTime::now(),
+        need: "",
+        since: now,
+        turn: now,
         last_event: Instant::now(),
         activity: String::new(),
         detail: String::new(),
         mode: String::new(),
+        tool: String::new(),
+        request: String::new(),
+        cwd: String::new(),
+        transcript: String::new(),
+        background: 0,
+        error: String::new(),
     });
     c.last_event = Instant::now();
-    if !ev.mode.is_empty() {
-        c.mode = ev.mode.clone();
+    for (field, value) in [(&mut c.mode, &ev.mode), (&mut c.cwd, &ev.cwd), (&mut c.transcript, &ev.transcript)] {
+        if !value.is_empty() {
+            *field = value.clone();
+        }
     }
+    let waiting = |c: &mut Claude, need: &'static str| {
+        c.set("needs");
+        c.need = need;
+        c.tool = ev.tool.clone();
+        c.request = ev.request.clone();
+        c.activity = ev.activity.clone();
+    };
     match ev.event.as_str() {
         "SessionStart" => {
             c.set("idle");
             c.activity.clear();
             c.detail.clear();
+            c.error.clear();
         }
         "UserPromptSubmit" => {
-            c.state = "working";
-            c.since = SystemTime::now(); // a new turn starts the clock again
+            c.set("working");
+            c.since = now; // a new turn starts the clock again
+            c.turn = now;
             c.activity.clear();
+            c.error.clear();
+            c.background = 0;
             c.detail = ev.detail.clone();
         }
+        "PreToolUse" if ev.tool == "AskUserQuestion" => waiting(c, "question"),
+        "PreToolUse" if ev.tool == "ExitPlanMode" => waiting(c, "plan"),
         "PreToolUse" => {
-            let tool = ev.activity.split(':').next().unwrap_or("");
-            c.set(if claude::ASKING_TOOLS.contains(&tool) { "needs" } else { "working" });
+            c.set("working");
             c.activity = ev.activity.clone();
         }
-        "PermissionRequest" => {
+        "PermissionRequest" => waiting(c, "permission"),
+        "Notification" if ev.kind == "permission_prompt" && c.state != "needs" => {
             c.set("needs");
-            c.activity = ev.activity.clone();
-        }
-        "Notification" if ev.kind == "permission_prompt" => {
-            c.set("needs");
+            c.need = "permission";
             if c.activity.is_empty() {
                 c.detail = ev.detail.clone();
             }
@@ -139,6 +202,11 @@ fn on_hook(sess: &Session, ev: &proto::HookEvent) {
             c.set("done");
             c.activity.clear();
             c.detail = ev.detail.clone();
+            c.background = ev.background;
+        }
+        "StopFailure" => {
+            c.set("error");
+            c.error = if ev.error.is_empty() { "API error".into() } else { ev.error.clone() };
         }
         _ => {}
     }
@@ -294,6 +362,7 @@ pub fn run(paths: &Paths, foreground: bool) -> io::Result<()> {
 
     let d = Arc::new(Daemon {
         sessions: Mutex::new(BTreeMap::new()),
+        last_local_input: AtomicU64::new(0),
         next_session: AtomicU32::new(1),
         next_client: AtomicU64::new(1),
         connections: AtomicUsize::new(0),
@@ -431,6 +500,7 @@ fn create_session(d: &Arc<Daemon>, req: &AttachReq) -> io::Result<Arc<Session>> 
         master,
         writer: Mutex::new(writer),
         exit_code: Mutex::new(None),
+        last_output: AtomicU64::new(unix_ms()),
         claude: Mutex::new(None),
         inner: Mutex::new(Inner {
             parser: vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK_LINES),
@@ -473,6 +543,7 @@ fn pty_reader(d: Arc<Daemon>, sess: Arc<Session>, mut reader: File, mut child: C
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                sess.last_output.store(unix_ms(), Ordering::Relaxed);
                 let mut inner = lock(&sess.inner);
                 inner.parser.process(&buf[..n]);
                 for slot in inner.clients.values() {
@@ -566,6 +637,9 @@ fn attach(d: &Arc<Daemon>, mut sock: UnixStream, req: AttachReq) -> io::Result<(
     loop {
         match proto::read_frame(&mut sock) {
             Ok((proto::INPUT, data)) => {
+                if req.kind == ClientKind::Local {
+                    d.last_local_input.store(unix(SystemTime::now()), Ordering::Relaxed);
+                }
                 let _ = lock(&sess.writer).write_all(&data);
             }
             Ok((proto::RESIZE, p)) => {
@@ -612,7 +686,12 @@ fn attach(d: &Arc<Daemon>, mut sock: UnixStream, req: AttachReq) -> io::Result<(
 
 fn list(d: &Daemon) -> String {
     let sessions = lock(&d.sessions);
-    let mut out = format!("daemon\t{}\t{}\n", std::process::id(), d.started.elapsed().as_secs());
+    let mut out = format!(
+        "daemon\t{}\t{}\t{}\n",
+        std::process::id(),
+        d.started.elapsed().as_secs(),
+        d.last_local_input.load(Ordering::Relaxed)
+    );
     for s in sessions.values() {
         let (windows, remote, rows, cols) = {
             let inner = lock(&s.inner);
@@ -621,21 +700,22 @@ fn list(d: &Daemon) -> String {
         };
         let running = pty::foreground_pgrp(s.master.as_raw_fd()).map(pty::proc_name).unwrap_or_default();
         let age = s.created.elapsed().map(|e| e.as_secs()).unwrap_or(0);
-        // Claude fields (empty without Claude): state, since (Unix time), activity, detail, mode.
-        let claude = match &*lock(&s.claude) {
-            Some(c) => format!(
-                "{}\t{}\t{}\t{}\t{}",
-                c.state,
-                unix(c.since),
-                field(&c.activity),
-                field(&c.detail),
-                field(&c.mode)
-            ),
-            None => "\t\t\t\t".to_string(),
-        };
+        // Claude's state as one JSON object (no tabs or newlines in compact JSON), or empty.
+        let claude = lock(&s.claude).as_ref().map(Claude::to_json).unwrap_or_default();
         out.push_str(&format!(
-            "session\t{}\t{}\t{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            s.id, s.name, windows, cols, rows, running, s.cwd, age, remote, claude, unix(s.created)
+            "session\t{}\t{}\t{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            s.id,
+            s.name,
+            windows,
+            cols,
+            rows,
+            running,
+            field(&s.cwd),
+            age,
+            remote,
+            claude,
+            unix(s.created),
+            s.last_output.load(Ordering::Relaxed) / 1000
         ));
     }
     out
@@ -643,6 +723,10 @@ fn list(d: &Daemon) -> String {
 
 fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 /// A LIST field: no tabs or newlines.

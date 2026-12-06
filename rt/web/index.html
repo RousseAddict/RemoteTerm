@@ -24,6 +24,11 @@
   </header>
 
   <button id="banner" hidden><span id="banner-title"></span><span id="banner-text"></span></button>
+  <div id="timer" hidden role="status">
+    <span id="timer-text"><b id="timer-left"></b><span id="timer-at"></span></span>
+    <button class="timer-add">+1 h</button>
+    <button class="timer-none">No limit</button>
+  </div>
 
   <main>
     <section id="view-pair" class="view" hidden>
@@ -39,7 +44,8 @@
     </section>
 
     <section id="view-list" class="view" hidden>
-      <ul id="sessions" aria-label="Sessions"></ul>
+      <div id="summary" role="status"></div>
+      <ul id="sessions" aria-label="Agents and terminals"></ul>
       <p id="empty" class="msg center" hidden>No sessions yet. Start one here, or open a Terminal window on the Mac.</p>
       <div class="actions"><button id="new" class="primary">New session</button></div>
     </section>
@@ -60,7 +66,7 @@
 
   <div id="approve" hidden role="group" aria-label="Claude is asking">
     <div id="approve-what"></div>
-    <div id="approve-options"></div>
+    <div id="approve-options" class="answers"></div>
   </div>
   <div id="compose" hidden>
     <textarea id="compose-text" rows="1" placeholder="Type, dictate or paste…" aria-label="Text to send"></textarea>
@@ -74,7 +80,40 @@
     </div>
   </nav>
 
+  <div id="peek" hidden>
+    <div id="peek-backdrop"></div>
+    <div id="peek-sheet" role="dialog" aria-label="Agent">
+      <div id="peek-head">
+        <span id="peek-state" class="badge"></span>
+        <span id="peek-where"></span>
+        <button id="peek-close" class="icon" aria-label="Close">✕</button>
+      </div>
+      <div id="peek-body"></div>
+      <div id="peek-menu" class="answers"></div>
+      <div id="peek-compose">
+        <div id="peek-quick"></div>
+        <textarea id="peek-text" rows="2" placeholder="Reply to Claude… (dictation works)" aria-label="Message to Claude"></textarea>
+        <div id="peek-actions">
+          <button id="peek-stop" class="ghost">Stop</button>
+          <button id="peek-mode" class="ghost" aria-label="Permission mode">mode</button>
+          <span class="grow"></span>
+          <button id="peek-send" class="primary">Send</button>
+        </div>
+        <div id="peek-receipt" role="status"></div>
+      </div>
+      <button id="peek-open" class="link">Open terminal ›</button>
+    </div>
+  </div>
+
   <div id="menu" hidden role="menu">
+    <div class="menu-block">
+      <div class="menu-row"><span>Remote access</span><span id="menu-time" class="menu-value"></span></div>
+      <div class="menu-buttons">
+        <button class="timer-add">+1 h</button>
+        <button class="timer-none">No limit</button>
+        <button id="menu-limit">Turn off in 1 h</button>
+      </div>
+    </div>
     <div class="menu-row"><span>Text size</span><span><button id="font-down" aria-label="Smaller text">A−</button><button id="font-up" aria-label="Larger text">A+</button></span></div>
     <button id="menu-forget" class="menu-item">Forget this device…</button>
     <p class="menu-note" id="menu-device"></p>

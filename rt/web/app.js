@@ -1,7 +1,7 @@
 // rt remote page: pair once, list sessions, attach to one with xterm.js.
 // Protocol (WebSocket /ws): text commands to the server (`auth`, `pair`, `list`, `attach`,
-// `new`, `resize`, `detach`), JSON text back, terminal output as binary frames, keyboard
-// input as binary frames.
+// `new`, `resize`, `detach`, agent actions, `time add SECS|none`), JSON text back, terminal
+// output as binary frames, keyboard input as binary frames.
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -30,7 +30,12 @@ const state = {
   skew: 0,             // Mac clock minus ours, in seconds (times in messages are the Mac's)
   prevStates: null,    // session id -> Claude state, to alert on changes
   banner: null,        // { id, kind } of the alert banner shown
-  suppressApproval: 0, // hide the approval bar until then (just answered)
+  answeredSig: '',     // menu just answered (hidden until another one shows)
+  peek: null,          // session id shown in the peek sheet
+  sent: null,          // last message sent from the peek sheet: { id, at, busy }
+  seen: new Set(),     // results already looked at (no longer sorted first)
+  macInput: 0,         // last keystroke typed on the Mac (Unix time)
+  until: null,         // when the Mac turns remote access off (Unix time), null: no limit
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -179,10 +184,14 @@ function connect() {
     state.ready = false;
     state.session = null;
     setConn('down');
+    renderTimer();
     if (document.hidden) return; // reconnect when visible again
     const delay = Math.min(1000 * 2 ** state.retry, 8000);
     state.retry++;
-    if (state.retry > 3) {
+    if (state.until && macNow() >= state.until - 5) {
+      $('off-msg').textContent = `Remote access turned off at ${clockTime(state.until)}: its time limit was reached. To use it again, on the Mac: rt remote on. Retrying…`;
+      show('off');
+    } else if (state.retry > 3) {
       $('off-msg').textContent = `Can't reach ${location.host}. Remote access may be off, or this device isn't on the same Wi-Fi. On the Mac: rt remote on. Retrying…`;
       show('off');
     }
@@ -227,11 +236,33 @@ function onMessage(m) {
       break;
     case 'sessions':
       state.sessions = m.list || [];
+      state.macInput = m.mac_input || 0;
+      if ('until' in m) state.until = m.until;
+      renderTimer();
       notifyChanges();
       if (state.view === 'term' && state.session !== null) setTitle({ id: state.session });
       renderList();
+      renderPeek();
       updateApproval();
       updateDocTitle();
+      break;
+    case 'answered':
+      toast(`Answered: ${m.label}`);
+      break;
+    case 'said':
+      if (state.sent && String(state.sent.id) === String(m.id)) state.sent.at = m.at;
+      renderReceipt(findSession(m.id));
+      break;
+    case 'stopped':
+      toast('Stop sent (Esc)');
+      break;
+    case 'mode_changed':
+      toast('Mode switched: the chip updates in a moment');
+      break;
+    case 'time':
+      state.until = m.until;
+      renderTimer();
+      toast(m.until ? `Remote access stays on until ${clockTime(m.until)}` : 'Remote access: no time limit');
       break;
     case 'attached':
       state.session = m.id;
@@ -290,10 +321,10 @@ function setTitle(m) {
     $('title-sub').textContent = state.view === 'list' && state.device ? 'sessions' : '';
     return;
   }
-  const s = state.sessions.find((x) => x.id === m.id);
+  const s = findSession(m.id);
   const c = s && s.claude;
   $('title-main').textContent = c ? 'claude' : s && s.running ? s.running : `session ${m.id}`;
-  $('title-sub').textContent = `#${m.id}${c ? ' · ' + (CLAUDE_LABEL[c.state] || c.state) : ''}${s ? ' · ' + s.cwd : ''}`;
+  $('title-sub').textContent = `#${m.id}${c ? ' · ' + stateLabel(c) : ''}${s ? ' · ' + (c ? project(s) : s.cwd) : ''}`;
 }
 
 const SHELLS = new Set(['zsh', 'bash', 'sh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', '-zsh', '-bash', '-sh', 'login']);
@@ -305,16 +336,63 @@ function age(s) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Claude: dashboard, alerts, approval bar
+// Agents: home list, peek sheet, alerts, approval bar.
+// The server sends each Claude session's state (from its hooks), the full pending request and
+// the choice menu read from its screen. Answers carry the menu's signature: the server types the
+// key only if that exact menu is still on screen.
 
-const CLAUDE_LABEL = { needs: 'needs you', working: 'working', done: 'done', idle: 'ready' };
-const PRIORITY = { needs: 0, done: 1, working: 2, idle: 3 };
+const CLAUDE_LABEL = { needs: 'needs you', working: 'working', done: 'done', idle: 'ready', error: 'error' };
+const NEED_LABEL = { permission: 'permission', question: 'question', plan: 'plan to approve' };
+const QUIET_AFTER = 120;  // a working agent silent this long shows "quiet"
+const FINISHED_MIN = 30;  // only turns at least this long ping when they finish
+const MAC_PRESENCE = 60;  // no alerts while someone typed on the Mac this recently
+// Claude's internal mode names, as its status line words them.
+const MODE_NAME = { default: 'manual mode', acceptEdits: 'accept edits', plan: 'plan mode', auto: 'auto mode', bypassPermissions: 'bypass permissions' };
+const modeName = (c) => c.screen_mode || MODE_NAME[c.mode] || c.mode || '';
+const QUICK = ['Continue', 'Yes, go ahead', 'Run the tests', 'Explain what you changed'];
+const DANGER = /\brm\s+-[a-z]*(rf|fr)|\brm\s+-[a-z]*r[a-z]*\s+-[a-z]*f|git\s+push\b.*(--force|\s-f\b)|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b|\bdrop\s+(table|database)\b|\bmkfs|\bdd\s+if=|chmod\s+-R\s+777|\bsudo\b/i;
+
 const nowSec = () => Date.now() / 1000 + state.skew;
 const ago = (since) => age(Math.max(0, Math.round(nowSec() - since)));
+const macActive = () => state.macInput > 0 && nowSec() - state.macInput < MAC_PRESENCE;
+const findSession = (id) => state.sessions.find((x) => String(x.id) === String(id));
+const doneKey = (s) => `${s.id}:${s.claude && s.claude.since}`;
+const firstLine = (t) => (t || '').split('\n').find((l) => l.trim()) || '';
 
+function stateLabel(c) {
+  if (!c) return '';
+  return c.state === 'needs' ? NEED_LABEL[c.need] || 'needs you' : CLAUDE_LABEL[c.state] || c.state;
+}
+
+function isDangerous(c) {
+  return !!c && c.need === 'permission' && c.tool === 'Bash' && !!c.request && DANGER.test(c.request.command || '');
+}
+
+// One line, no model call: what it does, what it asks, or what it answered.
+function statusLine(s) {
+  const c = s.claude;
+  const r = c.request || {};
+  if (c.state === 'needs') {
+    if (c.need === 'question') return ((r.questions || [])[0] || {}).question || 'Claude has a question';
+    if (c.need === 'plan') return 'Plan: ' + firstLine((r.plan || '').replace(/^#+\s*/gm, ''));
+    if (c.tool === 'Bash' && r.command) return r.command;
+    return c.activity || c.detail || 'Claude is waiting for you';
+  }
+  if (c.state === 'working') return c.activity || (c.detail ? `“${c.detail}”` : 'Thinking…');
+  if (c.state === 'done') return c.detail || 'Finished';
+  if (c.state === 'error') return c.error || 'The turn failed';
+  return 'Ready for a prompt';
+}
+
+// Attention order: needs you, errors, unseen results, working, ready; plain terminals last.
+function rank(s) {
+  const c = s.claude;
+  if (!c) return 9;
+  if (c.state === 'done') return state.seen.has(doneKey(s)) ? 4 : 2;
+  return { needs: 0, error: 1, working: 3, idle: 5 }[c.state] ?? 6;
+}
 function sortedSessions() {
-  const rank = (s) => (s.claude ? PRIORITY[s.claude.state] ?? 4 : 5);
-  return [...state.sessions].sort((a, b) => rank(a) - rank(b) || a.id - b.id);
+  return [...state.sessions].sort((a, b) => rank(a) - rank(b) || (a.claude && b.claude ? a.claude.since - b.claude.since : 0) || a.id - b.id);
 }
 
 function timeSpan(since, prefix) {
@@ -326,56 +404,310 @@ function timeSpan(since, prefix) {
   return span;
 }
 
-// Durations tick without re-rendering the list (re-rendering could swallow a tap).
+// Durations tick without re-rendering (re-rendering could swallow a tap).
 setInterval(() => {
   for (const el of document.querySelectorAll('[data-since]')) el.textContent = el.dataset.prefix + ago(Number(el.dataset.since));
 }, 5000);
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function project(s) {
+  const c = s.claude;
+  const dir = (c && c.cwd) || s.cwd || '';
+  return dir.split('/').filter(Boolean).pop() || dir || '~';
+}
 
 function renderList() {
   if (state.view !== 'list') return;
   const ul = $('sessions');
   ul.textContent = '';
+  const agents = state.sessions.filter((s) => s.claude);
+  const count = (st) => agents.filter((s) => s.claude.state === st).length;
+  const parts = [];
+  if (count('needs')) parts.push(`${count('needs')} need${count('needs') > 1 ? '' : 's'} you`);
+  if (count('error')) parts.push(`${count('error')} error${count('error') > 1 ? 's' : ''}`);
+  if (count('working')) parts.push(`${count('working')} working`);
+  if (count('done')) parts.push(`${count('done')} done`);
+  $('summary').textContent = agents.length ? parts.join(' · ') || `${agents.length} ready` : 'No Claude running';
+  $('summary').className = count('needs') || count('error') ? 'attn' : '';
   $('empty').hidden = state.sessions.length > 0;
+  let terminalsHeader = false;
   for (const s of sortedSessions()) {
     const c = s.claude;
     const li = document.createElement('li');
-    const b = document.createElement('button');
-    b.className = 'session' + (c ? ` st-${c.state}` : '');
-    b.innerHTML = '<div class="line1"><span class="prog"></span><span class="id"></span></div><div class="what"></div><div class="cwd"></div><div class="meta"></div>';
-    const prog = b.querySelector('.prog');
+    const b = el('button', c ? `agent st-${c.state}` : 'session');
     if (c) {
-      const badge = document.createElement('span');
-      badge.className = `badge ${c.state}`;
-      badge.textContent = CLAUDE_LABEL[c.state] || c.state;
+      const top = el('div', 'a-top');
+      const badge = el('span', `badge ${c.state} ${c.need || ''}`, stateLabel(c));
       if (c.state !== 'idle') badge.appendChild(timeSpan(c.since, ' · '));
-      prog.textContent = 'claude ';
-      prog.appendChild(badge);
-      const what = c.state === 'done' || !c.activity ? c.detail : c.activity;
-      b.querySelector('.what').textContent = what || '';
+      top.appendChild(badge);
+      if (c.state === 'working' && s.quiet && nowSec() - s.quiet >= QUIET_AFTER) top.appendChild(timeSpan(s.quiet, 'quiet '));
+      if (c.state === 'done' && c.background) top.appendChild(el('span', 'chip', `${c.background} in background`));
+      top.appendChild(el('span', 'a-where', `${project(s)} · #${s.id}`));
+      b.appendChild(top);
+      b.appendChild(el('div', 'a-line', statusLine(s)));
+      const mode = modeName(c);
+      if (mode && mode !== 'manual mode') b.appendChild(el('div', 'a-meta', mode));
+      b.addEventListener('click', () => openPeek(s.id));
+      onLongPress(b, () => attach(s.id));
     } else {
+      if (!terminalsHeader) {
+        terminalsHeader = true;
+        ul.appendChild(el('li', 'section', 'Terminals'));
+      }
       const idle = !s.running || SHELLS.has(s.running);
-      prog.textContent = idle ? `${s.running || 'shell'} (idle)` : s.running;
-      if (idle) prog.classList.add('idle');
+      const top = el('div', 'line1');
+      top.appendChild(el('span', idle ? 'prog idle' : 'prog', idle ? `${s.running || 'shell'} (idle)` : s.running));
+      top.appendChild(el('span', 'id', s.name === String(s.id) ? `#${s.id}` : `${s.name} · #${s.id}`));
+      b.appendChild(top);
+      b.appendChild(el('div', 'cwd', s.cwd));
+      const meta = [];
+      if (s.windows) meta.push(`${s.windows} window${s.windows > 1 ? 's' : ''}`);
+      if (s.remote) meta.push(`${s.remote} remote`);
+      if (!meta.length) meta.push('detached');
+      meta.push(`${s.cols}×${s.rows}`);
+      const metaEl = el('div', 'meta', meta.join(' · ') + ' · ');
+      metaEl.appendChild(timeSpan(s.created, 'started '));
+      b.appendChild(metaEl);
+      b.addEventListener('click', () => attach(s.id));
     }
-    b.querySelector('.what').hidden = !b.querySelector('.what').textContent;
-    b.querySelector('.id').textContent = s.name === String(s.id) ? `#${s.id}` : `${s.name} · #${s.id}`;
-    b.querySelector('.cwd').textContent = s.cwd;
-    const meta = [];
-    if (s.windows) meta.push(`${s.windows} window${s.windows > 1 ? 's' : ''}`);
-    if (s.remote) meta.push(`${s.remote} remote`);
-    if (!meta.length) meta.push('detached');
-    meta.push(`${s.cols}×${s.rows}`);
-    if (c && c.mode) meta.push(`${c.mode} mode`);
-    const metaEl = b.querySelector('.meta');
-    metaEl.textContent = meta.join(' · ') + ' · ';
-    metaEl.appendChild(timeSpan(s.created, 'started '));
-    b.addEventListener('click', () => attach(s.id));
     li.appendChild(b);
     ul.appendChild(li);
   }
 }
 
-// Alert when a Claude starts waiting for you (needs you) or finishes (done).
+function onLongPress(target, fn) {
+  let timer = null;
+  let fired = false;
+  target.addEventListener('pointerdown', () => { fired = false; timer = setTimeout(() => { fired = true; fn(); }, 550); });
+  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) target.addEventListener(ev, () => clearTimeout(timer));
+  target.addEventListener('click', (e) => { if (fired) { e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+}
+
+// --- Answer buttons (peek sheet and the approval bar in the terminal view)
+
+function renderMenu(box, s) {
+  const c = s.claude;
+  const m = c && c.state === 'needs' ? c.menu : null;
+  const sig = m && m.sig !== state.answeredSig ? m.sig : '';
+  if (box.dataset.sig === sig) return !!sig;
+  box.dataset.sig = sig;
+  box.textContent = '';
+  if (!sig) return false;
+  const danger = isDangerous(c);
+  for (const [key, label] of [...m.options, ['esc', 'Esc']]) {
+    const btn = el('button', key === '1' ? 'yes' : key === 'esc' ? 'esc' : '', key === 'esc' ? 'Esc' : `${key} · ${label}`);
+    const risky = danger && key !== 'esc' && /^yes/i.test(label);
+    btn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (risky && btn.dataset.armed !== '1') {
+        btn.dataset.armed = '1';
+        btn.textContent = 'Tap again to allow it';
+        btn.classList.add('armed');
+        setTimeout(() => { if (btn.isConnected) { btn.dataset.armed = ''; btn.classList.remove('armed'); btn.textContent = `${key} · ${label}`; } }, 4000);
+        return;
+      }
+      send(`answer ${s.id} ${m.sig} ${key}`);
+      state.answeredSig = m.sig; // hidden until the screen shows another menu
+      resetDirect();
+      renderPeek();
+      updateApproval();
+    });
+    box.appendChild(btn);
+  }
+  return true;
+}
+
+function updateApproval() {
+  const s = state.view === 'term' ? findSession(state.session) : null;
+  const c = s && s.claude;
+  const box = $('approve-options');
+  const shown = !!s && renderMenu(box, s);
+  if (shown) $('approve-what').textContent = c.tool === 'Bash' && c.request ? c.request.command : c.activity || c.detail || 'Claude is waiting for your answer';
+  if ($('approve').hidden === shown) {
+    $('approve').hidden = !shown;
+    scheduleFit();
+  }
+}
+
+// --- Peek sheet: answer and talk to an agent without opening its terminal
+
+function openPeek(id) {
+  state.peek = String(id);
+  state.sent = null;
+  $('peek-text').value = '';
+  $('peek').hidden = false;
+  renderPeek();
+}
+function closePeek() {
+  state.peek = null;
+  $('peek').hidden = true;
+}
+
+function diffBlock(oldText, newText) {
+  const pre = el('pre', 'diff');
+  const add = (text, cls, mark) => {
+    const lines = (text || '').split('\n');
+    for (const line of lines.slice(0, 80)) pre.appendChild(el('span', cls, `${mark} ${line}\n`));
+    if (lines.length > 80) pre.appendChild(el('span', 'more', `  … ${lines.length - 80} more lines\n`));
+  };
+  add(oldText, 'del', '−');
+  add(newText, 'add', '+');
+  return pre;
+}
+
+function relPath(c, path) {
+  const base = (c.cwd || '').replace(/\/$/, '');
+  return path && base && path.startsWith(base + '/') ? path.slice(base.length + 1) : path || '';
+}
+
+function renderRequest(box, s) {
+  const c = s.claude;
+  const r = c.request || {};
+  const p = (text, cls) => box.appendChild(el('p', cls || '', text));
+  const code = (text) => box.appendChild(el('pre', 'code', text));
+  if (c.need === 'question') {
+    for (const q of r.questions || []) {
+      p(q.question || '', 'q');
+      for (const o of q.options || []) p(`• ${o.label || o}${o.description ? ' — ' + o.description : ''}`, 'opt');
+    }
+    return;
+  }
+  if (c.need === 'plan') {
+    p('Claude proposes this plan:');
+    code(r.plan || '(plan not available)');
+    return;
+  }
+  switch (c.tool) {
+    case 'Bash':
+      p('Claude wants to run:');
+      code(r.command || '');
+      if (r.description) p(r.description, 'muted');
+      break;
+    case 'Edit':
+      p(`Edit ${relPath(c, r.file_path)}`);
+      box.appendChild(diffBlock(r.old_string, r.new_string));
+      break;
+    case 'MultiEdit':
+      p(`Edit ${relPath(c, r.file_path)} (${(r.edits || []).length} changes)`);
+      for (const e of (r.edits || []).slice(0, 5)) box.appendChild(diffBlock(e.old_string, e.new_string));
+      break;
+    case 'Write':
+      p(`Write ${relPath(c, r.file_path)}`);
+      code((r.content || '').split('\n').slice(0, 40).join('\n'));
+      break;
+    case 'WebFetch':
+      p('Claude wants to fetch:');
+      code(r.url || '');
+      break;
+    default:
+      p(c.activity || c.tool || 'Claude is waiting for your answer');
+      if (c.request) code(JSON.stringify(c.request, null, 2).slice(0, 4000));
+  }
+  if (isDangerous(c)) box.appendChild(el('p', 'risk', '⚠ This can delete or overwrite things: allowing needs a second tap'));
+}
+
+function renderPeek() {
+  if (!state.peek) return;
+  const s = findSession(state.peek);
+  if (!s || !s.claude) {
+    if (s) { closePeek(); return; }
+    $('peek-body').textContent = 'This session has ended.';
+    $('peek-menu').textContent = '';
+    return;
+  }
+  const c = s.claude;
+  if (c.state === 'done') state.seen.add(doneKey(s));
+  $('peek-where').textContent = `${project(s)} · #${s.id}`;
+  const badge = $('peek-state');
+  badge.className = `badge ${c.state} ${c.need || ''}`;
+  badge.textContent = stateLabel(c);
+  if (c.state !== 'idle') badge.appendChild(timeSpan(c.since, ' · '));
+  const body = $('peek-body');
+  body.textContent = '';
+  if (c.state === 'needs') renderRequest(body, s);
+  else if (c.state === 'working') {
+    body.appendChild(el('p', '', c.activity ? `Now: ${c.activity}` : 'Thinking…'));
+    if (s.quiet && nowSec() - s.quiet >= QUIET_AFTER) body.appendChild(el('p', 'risk', `No output for ${ago(s.quiet)}: it may be stuck. Open the terminal to check.`));
+    if (c.detail) body.appendChild(el('p', 'muted', `You asked: ${c.detail}`));
+  } else if (c.state === 'done') {
+    body.appendChild(el('p', 'reply', c.detail || 'Finished.'));
+    if (c.background) body.appendChild(el('p', 'muted', `${c.background} background task(s) still running.`));
+  } else if (c.state === 'error') {
+    body.appendChild(el('p', 'risk', `The turn failed: ${c.error || 'API error'}`));
+  } else body.appendChild(el('p', 'muted', 'Claude is ready for a prompt.'));
+  renderMenu($('peek-menu'), s);
+  $('peek-stop').hidden = !(c.state === 'working' || c.state === 'needs');
+  $('peek-mode').textContent = modeName(c) || 'mode';
+  renderReceipt(s);
+}
+
+function renderQuick() {
+  const box = $('peek-quick');
+  box.textContent = '';
+  let custom = [];
+  try { custom = JSON.parse(store.get('rt.quick') || '[]'); } catch { custom = []; }
+  for (const text of [...QUICK, ...custom]) {
+    const chip = el('button', 'chip', text);
+    chip.addEventListener('click', () => say(text));
+    if (custom.includes(text)) onLongPress(chip, () => {
+      if (!confirm(`Remove the quick reply “${text}”?`)) return;
+      store.set('rt.quick', JSON.stringify(custom.filter((t) => t !== text)));
+      renderQuick();
+    });
+    box.appendChild(chip);
+  }
+  const add = el('button', 'chip add', '＋');
+  add.setAttribute('aria-label', 'Save the text as a quick reply');
+  add.addEventListener('click', () => {
+    const text = $('peek-text').value.trim();
+    if (!text) return toast('Type a reply first, then ＋ saves it');
+    if (!custom.includes(text)) store.set('rt.quick', JSON.stringify([...custom, text]));
+    renderQuick();
+  });
+  box.appendChild(add);
+}
+
+function say(text) {
+  if (!state.peek || !text.trim()) return;
+  const s = findSession(state.peek);
+  state.sent = { id: state.peek, at: 0, busy: !!(s && s.claude && s.claude.state === 'working') };
+  send(`say ${state.peek} ${text}`);
+  renderReceipt(s);
+}
+
+function renderReceipt(s) {
+  const r = $('peek-receipt');
+  const sent = state.sent;
+  if (!sent || !s || String(sent.id) !== String(s.id)) { r.textContent = ''; return; }
+  const c = s.claude || {};
+  if (sent.at && c.turn >= sent.at) r.textContent = '✓ Claude received it';
+  else if (sent.at) r.textContent = sent.busy ? 'Sent · Claude will read it after the current step' : 'Sent · waiting for Claude…';
+  else r.textContent = 'Sending…';
+}
+
+$('peek-send').addEventListener('click', () => {
+  const t = $('peek-text');
+  if (!t.value.trim()) return;
+  say(t.value);
+  t.value = '';
+});
+$('peek-stop').addEventListener('click', () => { if (state.peek) send(`stop ${state.peek}`); });
+$('peek-mode').addEventListener('click', () => {
+  if (state.peek && confirm("Switch Claude's permission mode (like Shift+Tab on the Mac)?")) send(`mode ${state.peek}`);
+});
+$('peek-open').addEventListener('click', () => { const id = state.peek; closePeek(); attach(Number(id)); });
+$('peek-close').addEventListener('click', closePeek);
+$('peek-backdrop').addEventListener('click', closePeek);
+renderQuick();
+
+// --- Alerts: once per change, not for what you're looking at, not while you're at the Mac
+
 function notifyChanges() {
   const prev = state.prevStates;
   const next = new Map(state.sessions.map((s) => [s.id, s.claude ? s.claude.state : '']));
@@ -384,13 +716,15 @@ function notifyChanges() {
   if (!prev) return; // first list after (re)connecting
   for (const s of state.sessions) {
     const was = prev.get(s.id) || '';
-    const now = s.claude ? s.claude.state : '';
-    if (now === was) continue;
-    const watching = state.view === 'term' && state.session === s.id && !document.hidden;
-    if (now === 'needs') {
+    const c = s.claude;
+    const now = c ? c.state : '';
+    if (now === was || document.hidden) continue;
+    const watching = (state.view === 'term' && state.session === s.id) || String(state.peek) === String(s.id);
+    if (watching || macActive()) continue;
+    if (now === 'needs' || now === 'error') {
       beep('needs');
-      if (!watching) showBanner(s, 'needs');
-    } else if (now === 'done' && was === 'working' && !watching) {
+      showBanner(s, now);
+    } else if (now === 'done' && was === 'working' && c.since - c.turn >= FINISHED_MIN) {
       beep('done');
       showBanner(s, 'done');
     }
@@ -399,10 +733,9 @@ function notifyChanges() {
 
 let bannerTimer = null;
 function showBanner(s, kind) {
-  const c = s.claude || {};
-  const where = `#${s.id} ${s.cwd.split('/').pop() || s.cwd}`;
-  $('banner-title').textContent = kind === 'needs' ? `Claude needs you · ${where}` : `Claude is done · ${where}`;
-  $('banner-text').textContent = (kind === 'needs' ? c.activity || c.detail : c.detail) || '';
+  const titles = { needs: `Claude needs you · ${project(s)}`, error: `Claude stopped with an error · ${project(s)}`, done: `Claude is done · ${project(s)}` };
+  $('banner-title').textContent = titles[kind];
+  $('banner-text').textContent = statusLine(s);
   $('banner').className = kind;
   $('banner').hidden = false;
   state.banner = { id: s.id, kind };
@@ -416,11 +749,49 @@ function hideBanner() {
 $('banner').addEventListener('click', () => {
   const b = state.banner;
   hideBanner();
-  if (b) attach(b.id);
+  if (b) openPeek(b.id);
 });
 
+// --- Remote access time limit: a banner when it's about to end, controls in the ⋯ menu
+
+const TIMER_WARN = 10 * 60; // banner when less than this is left (seconds)
+function macNow() { return Date.now() / 1000 + state.skew; }
+function clockTime(t) {
+  return new Date((t - state.skew) * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+function timeLeft(secs) {
+  if (secs < 60) return `${Math.max(0, Math.round(secs))} s`;
+  const mins = Math.ceil(secs / 60);
+  if (mins < 60) return `${mins} min`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m ? `${h} h ${m} min` : `${h} h`;
+}
+function renderTimer() {
+  const u = state.until;
+  const rest = u ? u - macNow() : Infinity;
+  $('menu-time').textContent = u ? `until ${clockTime(u)} (${timeLeft(rest)} left)` : 'no time limit';
+  for (const b of document.querySelectorAll('#menu .timer-add, #menu .timer-none')) b.hidden = !u;
+  $('menu-limit').hidden = !!u;
+  const show = state.ready && !!u && rest <= TIMER_WARN;
+  $('timer').hidden = !show;
+  if (show) {
+    $('timer-left').textContent = `Remote access ends in ${timeLeft(rest)}`;
+    $('timer-at').textContent = `at ${clockTime(u)}`;
+    $('timer').classList.toggle('soon', rest <= 120);
+  }
+}
+setInterval(renderTimer, 5000);
+for (const b of document.querySelectorAll('.timer-add')) b.addEventListener('click', () => send('time add 3600'));
+for (const b of document.querySelectorAll('.timer-none')) {
+  b.addEventListener('click', () => {
+    if (confirm('Keep remote access on with no time limit?\n\nIt stays on until you run rt remote off on the Mac (or set a limit again in this menu), and the Mac won\'t go to sleep by itself meanwhile.')) send('time none');
+  });
+}
+$('menu-limit').addEventListener('click', () => send('time add 3600'));
+
 function updateDocTitle() {
-  const n = state.sessions.filter((s) => s.claude && s.claude.state === 'needs').length;
+  const n = state.sessions.filter((s) => s.claude && (s.claude.state === 'needs' || s.claude.state === 'error')).length;
   document.title = n ? `(${n}) rt` : 'rt';
 }
 
@@ -448,66 +819,6 @@ function beep(kind) {
     t += 0.22;
   }
 }
-
-// The choice menu Claude is showing (permission, question, plan approval), read from the screen:
-// the highlighted line is drawn "❯ 1. Yes". Returns [{ key: '1', label: 'Yes' }, …] or [].
-function menuOptions() {
-  const b = term.buffer.active;
-  let opts = [];
-  let marked = false;
-  for (let y = b.baseY; y < b.baseY + term.rows; y++) {
-    const line = b.getLine(y);
-    const m = line && line.translateToString(true).match(/^[\s│|]*(❯|>)?\s*(\d)\.\s+(.*?)[\s│|]*$/);
-    if (!m) continue;
-    if (m[2] === '1') { opts = []; marked = false; } // a new menu starts: keep the last one
-    if (m[1]) marked = true;
-    opts.push({ key: m[2], label: m[3] });
-  }
-  return marked ? opts : [];
-}
-
-function updateApproval() {
-  const s = state.view === 'term' ? state.sessions.find((x) => x.id === state.session) : null;
-  const c = s && s.claude;
-  const bar = $('approve');
-  const show = !!c && c.state === 'needs' && Date.now() > state.suppressApproval;
-  if (show) {
-    $('approve-what').textContent = c.activity || c.detail || 'Claude is waiting for your answer';
-    const opts = menuOptions();
-    const list = opts.length ? opts : [{ key: '1', label: '' }, { key: '2', label: '' }, { key: '3', label: '' }];
-    const box = $('approve-options');
-    const sig = JSON.stringify(list);
-    if (box.dataset.sig !== sig) {
-      box.dataset.sig = sig;
-      box.textContent = '';
-      for (const o of [...list, { key: '\x1b', label: 'Esc' }]) {
-        const btn = document.createElement('button');
-        btn.className = o.key === '1' ? 'yes' : o.key === '\x1b' ? 'esc' : '';
-        btn.textContent = o.key === '\x1b' ? 'Esc' : o.label ? `${o.key} · ${o.label}` : o.key;
-        btn.addEventListener('pointerdown', (e) => {
-          e.preventDefault();
-          sendInput(o.key);
-          resetDirect();
-          state.suppressApproval = Date.now() + 4000; // until Claude's state catches up
-          updateApproval();
-        });
-        box.appendChild(btn);
-      }
-    }
-  }
-  if (bar.hidden === show) {
-    bar.hidden = !show;
-    scheduleFit();
-  }
-}
-
-// Re-read the menu when the screen changes while Claude is asking.
-let approvalTimer = null;
-term.onWriteParsed(() => {
-  if ($('approve').hidden && !(state.sessions.find((x) => x.id === state.session) || {}).claude) return;
-  clearTimeout(approvalTimer);
-  approvalTimer = setTimeout(updateApproval, 250);
-});
 
 function attach(id) {
   show('term');

@@ -1,0 +1,16 @@
+[package]
+name = "rt"
+version = "0.1.0"
+edition = "2024"
+description = "remote-term: thin terminal session daemon (local core, M1)"
+publish = false
+
+[dependencies]
+# Both reviewed for M0 (build scripts, suspicious APIs, RustSec advisories) on 2026-12-05.
+libc = "0.2.191"
+vt100 = "0.18.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

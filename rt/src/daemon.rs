@@ -4,15 +4,16 @@
 //! writer per attached client. (Plain blocking I/O: poll/kqueue are unreliable on macOS ptys.)
 //!
 //! Policies:
-//! - Resize: the PTY takes the smallest size among attached clients. Clients larger than that
-//!   get a fresh snapshot so stale content is cleared.
+//! - Resize: the PTY takes the smallest size among attached clients that are in the foreground
+//!   (a phone in the background reports 0x0 and doesn't count). Every client is told the
+//!   effective size; clients larger than it get a fresh snapshot so stale content is cleared.
 //! - Closing a local window: if it was the last client and the shell is idle at its prompt,
 //!   the session ends (like closing a normal terminal). If a program is running (claude, vim…),
 //!   the session stays alive, detached, and can be re-attached with `rt attach`.
 //! - The daemon exits by itself when no sessions are left.
 use crate::paths::Paths;
 use crate::proto::{self, AttachReq, ClientKind, Dec, Enc};
-use crate::{lock, pty};
+use crate::{lock, pty, term};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -65,11 +66,25 @@ struct Inner {
     alive: bool,
 }
 
+/// What a client writer thread sends to its client.
+enum Msg {
+    Output(Vec<u8>),
+    Size(u16, u16),
+}
+
 struct Slot {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<Msg>,
     resync: Arc<AtomicBool>,
+    /// The client's own screen size; 0x0 while it is in the background.
     rows: u16,
     cols: u16,
+    kind: ClientKind,
+}
+
+impl Slot {
+    fn counts_for_size(&self) -> bool {
+        self.rows > 0 && self.cols > 0
+    }
 }
 
 fn now() -> u64 {
@@ -96,42 +111,47 @@ fn snapshot(parser: &vt100::Parser) -> Vec<u8> {
     out
 }
 
-/// Queue bytes for a client; if its queue is full, mark it for a snapshot resync instead.
-fn push(slot: &Slot, data: Vec<u8>) {
+/// Queue a message for a client; if its queue is full, mark it for a snapshot resync instead
+/// (the resync sends the current size and screen, so nothing that matters is lost).
+fn push(slot: &Slot, msg: Msg) {
     if slot.resync.load(Ordering::Acquire) {
         return;
     }
-    if let Err(TrySendError::Full(_)) = slot.tx.try_send(data) {
+    if let Err(TrySendError::Full(_)) = slot.tx.try_send(msg) {
         slot.resync.store(true, Ordering::Release);
     }
 }
 
-/// Apply the "smallest attached screen wins" policy.
-fn apply_size(sess: &Session, inner: &mut Inner) {
+/// Apply the "smallest screen in the foreground wins" policy. Returns true if the size changed
+/// (every client was then told the new size, and those of another size got a snapshot).
+fn apply_size(sess: &Session, inner: &mut Inner) -> bool {
     let Some((rows, cols)) = inner
         .clients
         .values()
+        .filter(|s| s.counts_for_size())
         .map(|s| (s.rows, s.cols))
         .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
     else {
-        return; // nobody attached: keep the last size
+        return false; // nobody in the foreground: keep the last size
     };
     if (rows, cols) == (inner.rows, inner.cols) {
-        return;
+        return false;
     }
     if let Err(e) = pty::set_size(sess.master.as_raw_fd(), rows, cols) {
         log!("session {}: resize failed: {e}", sess.id);
-        return;
+        return false;
     }
     inner.parser.set_size(nz(rows), nz(cols));
     inner.rows = rows;
     inner.cols = cols;
     let snap = snapshot(&inner.parser);
     for slot in inner.clients.values() {
+        push(slot, Msg::Size(rows, cols));
         if (slot.rows, slot.cols) != (rows, cols) {
-            push(slot, snap.clone());
+            push(slot, Msg::Output(snap.clone()));
         }
     }
+    true
 }
 
 pub fn run(paths: &Paths, foreground: bool) -> io::Result<()> {
@@ -146,6 +166,7 @@ pub fn run(paths: &Paths, foreground: bool) -> io::Result<()> {
         }
     }
     unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    close_inherited_fds();
     paths.ensure()?;
 
     // Single instance: wait for any previous daemon to release the lock (it may be exiting).
@@ -168,12 +189,16 @@ pub fn run(paths: &Paths, foreground: bool) -> io::Result<()> {
     });
 
     {
-        // Exit when there is nothing left to serve.
+        // Housekeeping: keep each terminal at rt's size, and exit when there is nothing left to serve.
         let d = d.clone();
         let sock_path = sock_path.clone();
         thread::spawn(move || loop {
             thread::sleep(Duration::from_millis(300));
-            let idle = lock(&d.sessions).is_empty() && d.connections.load(Ordering::SeqCst) == 0;
+            let sessions: Vec<Arc<Session>> = lock(&d.sessions).values().cloned().collect();
+            for sess in &sessions {
+                enforce_size(sess);
+            }
+            let idle = sessions.is_empty() && d.connections.load(Ordering::SeqCst) == 0;
             if idle && d.started.elapsed() > IDLE_EXIT_AFTER {
                 let _ = fs::remove_file(&sock_path);
                 log!("no sessions left, daemon exiting");
@@ -188,10 +213,10 @@ pub fn run(paths: &Paths, foreground: bool) -> io::Result<()> {
                 d.connections.fetch_add(1, Ordering::SeqCst);
                 let d = d.clone();
                 thread::spawn(move || {
-                    if let Err(e) = handle(&d, stream) {
-                        if e.kind() != io::ErrorKind::UnexpectedEof {
-                            log!("connection error: {e}");
-                        }
+                    if let Err(e) = handle(&d, stream)
+                        && e.kind() != io::ErrorKind::UnexpectedEof
+                    {
+                        log!("connection error: {e}");
                     }
                     d.connections.fetch_sub(1, Ordering::SeqCst);
                 });
@@ -200,6 +225,36 @@ pub fn run(paths: &Paths, foreground: bool) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Put the terminal back to rt's size if something else changed it. macOS's bash 3.2 reads the
+/// window size and writes it back when a command finishes (TIOCGWINSZ then TIOCSWINSZ): a resize
+/// landing in between (a phone attaching or rotating) is undone with the stale size, leaving the
+/// shell at the wrong size until the next resize. Checking costs one ioctl per session.
+fn enforce_size(sess: &Session) {
+    let inner = lock(&sess.inner);
+    if !inner.alive {
+        return;
+    }
+    let fd = sess.master.as_raw_fd();
+    let want = (inner.rows, inner.cols);
+    if let Some(actual) = term::window_size(fd)
+        && actual != want
+        && pty::set_size(fd, want.0, want.1).is_ok()
+    {
+        log!("session {}: terminal size was changed to {}x{} behind rt's back, restored {}x{}", sess.id, actual.1, actual.0, want.1, want.0);
+    }
+}
+
+/// Close every descriptor inherited from whoever started the daemon (except stdio). The
+/// daemon outlives its launcher, and stray descriptors (e.g. another terminal's PTY leaked by a
+/// multithreaded launcher) must not end up held by the daemon and its shells for hours.
+fn close_inherited_fds() {
+    let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let max = if max <= 0 { 1024 } else { max.min(65536) as i32 };
+    for fd in 3..max {
+        unsafe { libc::close(fd) };
+    }
 }
 
 fn handle(d: &Arc<Daemon>, mut sock: UnixStream) -> io::Result<()> {
@@ -279,8 +334,8 @@ fn create_session(d: &Arc<Daemon>, req: &AttachReq) -> io::Result<Arc<Session>> 
 fn find_session(d: &Daemon, target: &str) -> io::Result<Arc<Session>> {
     let sessions = lock(&d.sessions);
     let found = if target.is_empty() {
-        // Most recent session nobody is looking at.
-        sessions.values().rev().find(|s| lock(&s.inner).clients.is_empty()).cloned()
+        // Most recent session with no terminal window (a phone may be watching it).
+        sessions.values().rev().find(|s| lock(&s.inner).clients.values().all(|c| c.kind != ClientKind::Local)).cloned()
     } else {
         sessions.values().find(|s| s.name == target || s.id.to_string() == target).cloned()
     };
@@ -302,7 +357,7 @@ fn pty_reader(d: Arc<Daemon>, sess: Arc<Session>, mut reader: File, mut child: C
                 let mut inner = lock(&sess.inner);
                 inner.parser.process(&buf[..n]);
                 for slot in inner.clients.values() {
-                    push(slot, buf[..n].to_vec());
+                    push(slot, Msg::Output(buf[..n].to_vec()));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -324,19 +379,24 @@ fn pty_reader(d: Arc<Daemon>, sess: Arc<Session>, mut reader: File, mut child: C
     log!("session {} ended (exit {code})", sess.id);
 }
 
-fn client_writer(sess: Arc<Session>, rx: Receiver<Vec<u8>>, resync: Arc<AtomicBool>, mut sock: UnixStream) {
-    while let Ok(data) = rx.recv() {
-        let frame = if resync.load(Ordering::Acquire) {
-            // Lagging client: drop the backlog and send the current screen instead.
+fn client_writer(sess: Arc<Session>, rx: Receiver<Msg>, resync: Arc<AtomicBool>, mut sock: UnixStream) {
+    while let Ok(msg) = rx.recv() {
+        let sent = if resync.load(Ordering::Acquire) {
+            // Lagging client: drop the backlog and send the current size and screen instead.
             while rx.try_recv().is_ok() {}
-            let inner = lock(&sess.inner);
-            let snap = snapshot(&inner.parser);
-            resync.store(false, Ordering::Release);
-            snap
+            let (size, snap) = {
+                let inner = lock(&sess.inner);
+                resync.store(false, Ordering::Release);
+                (proto::resize_payload(inner.rows, inner.cols), snapshot(&inner.parser))
+            };
+            proto::write_frame(&mut sock, proto::SIZE, &size).and_then(|_| proto::write_frame(&mut sock, proto::OUTPUT, &snap))
         } else {
-            data
+            match msg {
+                Msg::Output(data) => proto::write_frame(&mut sock, proto::OUTPUT, &data),
+                Msg::Size(rows, cols) => proto::write_frame(&mut sock, proto::SIZE, &proto::resize_payload(rows, cols)),
+            }
         };
-        if proto::write_frame(&mut sock, proto::OUTPUT, &frame).is_err() {
+        if sent.is_err() {
             break;
         }
     }
@@ -364,12 +424,18 @@ fn attach(d: &Arc<Daemon>, mut sock: UnixStream, req: AttachReq) -> io::Result<(
         if !inner.alive {
             return proto::write_frame(&mut sock, proto::ERROR, b"session has ended");
         }
-        let slot = Slot { tx, resync: resync.clone(), rows: req.rows.max(1), cols: req.cols.max(1) };
-        if !req.create {
-            push(&slot, snapshot(&inner.parser));
+        let (rows, cols) = (req.rows, req.cols);
+        inner.clients.insert(client_id, Slot { tx, resync: resync.clone(), rows, cols, kind: req.kind });
+        // The newcomer needs the effective size and (for an existing session) the current screen.
+        // apply_size already sent both if the size changed and differs from the newcomer's own.
+        let changed = apply_size(&sess, &mut inner);
+        let slot = &inner.clients[&client_id];
+        if !changed {
+            push(slot, Msg::Size(inner.rows, inner.cols));
         }
-        inner.clients.insert(client_id, slot);
-        apply_size(&sess, &mut inner);
+        if !req.create && (!changed || (rows, cols) == (inner.rows, inner.cols)) {
+            push(slot, Msg::Output(snapshot(&inner.parser)));
+        }
     }
     {
         let sess = sess.clone();
@@ -388,8 +454,8 @@ fn attach(d: &Arc<Daemon>, mut sock: UnixStream, req: AttachReq) -> io::Result<(
                 if let (Ok(rows), Ok(cols)) = (dec.u16(), dec.u16()) {
                     let mut inner = lock(&sess.inner);
                     if let Some(slot) = inner.clients.get_mut(&client_id) {
-                        slot.rows = rows.max(1);
-                        slot.cols = cols.max(1);
+                        // 0 in either dimension = in the background (doesn't count for sizing).
+                        (slot.rows, slot.cols) = if rows == 0 || cols == 0 { (0, 0) } else { (rows, cols) };
                     }
                     apply_size(&sess, &mut inner);
                 }
@@ -403,14 +469,16 @@ fn attach(d: &Arc<Daemon>, mut sock: UnixStream, req: AttachReq) -> io::Result<(
         }
     }
 
-    let (remaining, alive) = {
+    let (windows_left, alive) = {
         let mut inner = lock(&sess.inner);
         inner.clients.remove(&client_id); // drops the sender: the writer thread finishes
         apply_size(&sess, &mut inner);
-        (inner.clients.len(), inner.alive)
+        (inner.clients.values().filter(|c| c.kind == ClientKind::Local).count(), inner.alive)
     };
     let _ = sock.shutdown(std::net::Shutdown::Both);
-    if alive && remaining == 0 && req.kind == ClientKind::Local && !explicit_detach {
+    // Closing the last terminal window of an idle shell ends it, like a normal window (a phone
+    // watching it doesn't change that: it would otherwise keep a dead prompt alive forever).
+    if alive && windows_left == 0 && req.kind == ClientKind::Local && !explicit_detach {
         let fg = pty::foreground_pgrp(sess.master.as_raw_fd());
         if fg == Some(sess.pid) {
             log!("session {}: window closed while idle, ending it", sess.id);
@@ -427,15 +495,16 @@ fn list(d: &Daemon) -> String {
     let sessions = lock(&d.sessions);
     let mut out = format!("daemon\t{}\t{}\n", std::process::id(), d.started.elapsed().as_secs());
     for s in sessions.values() {
-        let (clients, rows, cols) = {
+        let (windows, remote, rows, cols) = {
             let inner = lock(&s.inner);
-            (inner.clients.len(), inner.rows, inner.cols)
+            let remote = inner.clients.values().filter(|c| c.kind == ClientKind::Remote).count();
+            (inner.clients.len() - remote, remote, inner.rows, inner.cols)
         };
         let running = pty::foreground_pgrp(s.master.as_raw_fd()).map(pty::proc_name).unwrap_or_default();
         let age = s.created.elapsed().map(|e| e.as_secs()).unwrap_or(0);
         out.push_str(&format!(
-            "session\t{}\t{}\t{}\t{}x{}\t{}\t{}\t{}\n",
-            s.id, s.name, clients, cols, rows, running, s.cwd, age
+            "session\t{}\t{}\t{}\t{}x{}\t{}\t{}\t{}\t{}\n",
+            s.id, s.name, windows, cols, rows, running, s.cwd, age, remote
         ));
     }
     out

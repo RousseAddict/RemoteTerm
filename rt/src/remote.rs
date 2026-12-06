@@ -1,0 +1,975 @@
+//! Remote access (M2): a small HTTP/WebSocket server so a phone or a browser on the same Wi-Fi
+//! can attach to rt sessions.
+//!
+//! - It is its own process (`rt remote serve`) and runs only while remote access is on. The
+//!   session daemon never touches the network; `rt remote off` stops this process, which closes
+//!   the port and disconnects every device. Sessions keep running.
+//! - Only this Mac and peers on the local network (the subnet of an `en*` interface: Wi-Fi or
+//!   Ethernet) are served. VPN/ZeroTier interfaces are not (that comes with HTTPS in M4).
+//! - A device pairs once with a one-time code (QR code or typed), then authenticates with a
+//!   random token kept in the page's storage. Host and Origin are checked on every request, so
+//!   other websites and DNS-rebinding tricks can't reach it.
+//! - Plain HTTP: traffic is not encrypted on the Wi-Fi. Home network only (docs/PLAN.md §6).
+//! - While on, it keeps the Mac from idle-sleeping (`caffeinate -i`, ends with the server).
+use crate::client;
+use crate::paths::Paths;
+use crate::proto::{self, AttachReq, ClientKind, Dec};
+use crate::ws::{self, Message, json_str};
+use crate::{lock, pty};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_PORT: u16 = 7681;
+/// A pairing code is valid for 10 minutes and for one device.
+pub const PAIR_TTL_SECS: u64 = 600;
+/// Wrong codes allowed before the current code is cancelled.
+const PAIR_MAX_FAILURES: u32 = 5;
+/// Pairing codes avoid look-alike characters (0/O, 1/I/L, U).
+const PAIR_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTVWXYZ";
+const PAIR_LEN: usize = 8;
+const MAX_CONNECTIONS: usize = 16;
+const MAX_MESSAGE: usize = 1 << 20;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time a connected page has to authenticate or pair (someone may be typing a code).
+const AUTH_TIMEOUT: Duration = Duration::from_secs(180);
+/// Browsers answer pings by themselves, so a silent connection for this long is dead.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+const PING_EVERY: Duration = Duration::from_secs(25);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+macro_rules! log {
+    ($($arg:tt)*) => { eprintln!("[{}] {}", now(), format!($($arg)*)) };
+}
+
+fn other(msg: impl Into<String>) -> io::Error {
+    io::Error::other(msg.into())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small helpers: randomness, private files, time
+
+fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
+    let mut b = vec![0u8; n];
+    File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(b)
+}
+
+fn new_token() -> io::Result<String> {
+    Ok(random_bytes(32)?.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn new_code() -> io::Result<String> {
+    let mut code = String::new();
+    while code.len() < PAIR_LEN {
+        for b in random_bytes(16)? {
+            // Rejection sampling keeps every character equally likely.
+            if (b as usize) < 256 - 256 % PAIR_ALPHABET.len() && code.len() < PAIR_LEN {
+                code.push(PAIR_ALPHABET[b as usize % PAIR_ALPHABET.len()] as char);
+            }
+        }
+    }
+    Ok(code)
+}
+
+/// `ABCD2345` → `ABCD-2345`.
+pub fn format_code(code: &str) -> String {
+    let (a, b) = code.split_at(code.len() / 2);
+    format!("{a}-{b}")
+}
+
+fn normalize_code(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Write a file readable only by the user, atomically.
+fn write_private(path: &Path, data: &str) -> io::Result<()> {
+    let tmp = path.with_file_name(format!("{}.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("rt")));
+    {
+        let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(data.as_bytes())?;
+    }
+    fs::rename(&tmp, path)
+}
+
+fn remove_if_exists(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+/// Format a Unix time in local time with `strftime`.
+pub fn local_time(ts: u64, fmt: &str) -> String {
+    let Ok(cfmt) = CString::new(fmt) else { return String::new() };
+    unsafe {
+        let t = ts as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        let mut buf = [0u8; 64];
+        let n = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), cfmt.as_ptr(), &tm);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+}
+
+/// `90s`, `30m`, `2h`, `1h30m`, `1d`; a bare number means minutes.
+pub fn parse_duration(s: &str) -> Option<u64> {
+    let (mut total, mut num, mut any) = (0u64, String::new(), false);
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        let n: u64 = num.parse().ok()?;
+        num.clear();
+        let unit = match c {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            _ => return None,
+        };
+        total = total.checked_add(n.checked_mul(unit)?)?;
+        any = true;
+    }
+    if !num.is_empty() {
+        total = total.checked_add(num.parse::<u64>().ok()?.checked_mul(60)?)?;
+        any = true;
+    }
+    (any && total > 0).then_some(total)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paired devices and pairing codes (files in ~/.rt, private to the user)
+
+pub struct Device {
+    pub token: String,
+    pub created: u64,
+    pub name: String,
+}
+
+pub fn load_devices(paths: &Paths) -> Vec<Device> {
+    let text = fs::read_to_string(paths.remote_devices()).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(3, '\t');
+            let token = f.next()?.to_string();
+            let created = f.next()?.parse().ok()?;
+            let name = f.next().unwrap_or("").to_string();
+            (token.len() >= 32).then_some(Device { token, created, name })
+        })
+        .collect()
+}
+
+fn save_devices(paths: &Paths, devices: &[Device]) -> io::Result<()> {
+    let text: String = devices.iter().map(|d| format!("{}\t{}\t{}\n", d.token, d.created, d.name)).collect();
+    write_private(&paths.remote_devices(), &text)
+}
+
+/// Forget one device (1-based number as listed by `rt remote devices`) or `all`.
+/// A connected device is disconnected within a couple of seconds.
+pub fn forget(paths: &Paths, which: &str) -> io::Result<Vec<String>> {
+    let mut devices = load_devices(paths);
+    let removed: Vec<Device> = if which == "all" {
+        std::mem::take(&mut devices)
+    } else {
+        let n: usize = which.parse().map_err(|_| other(format!("'{which}' is not a device number (see `rt remote devices`)")))?;
+        if n == 0 || n > devices.len() {
+            return Err(other(format!("no device number {n} (see `rt remote devices`)")));
+        }
+        vec![devices.remove(n - 1)]
+    };
+    save_devices(paths, &devices)?;
+    Ok(removed.into_iter().map(|d| d.name).collect())
+}
+
+/// Create a fresh one-time pairing code (replacing any previous one).
+pub fn new_pairing(paths: &Paths) -> io::Result<String> {
+    paths.ensure()?;
+    let code = new_code()?;
+    write_private(&paths.remote_pair(), &format!("{code}\t{}\n", now() + PAIR_TTL_SECS))?;
+    Ok(code)
+}
+
+fn current_pairing(paths: &Paths) -> Option<String> {
+    let text = fs::read_to_string(paths.remote_pair()).ok()?;
+    let (code, expiry) = text.trim().split_once('\t')?;
+    (expiry.parse::<u64>().ok()? > now()).then(|| code.to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Network: which peers and host names are accepted, and the URLs to show
+
+/// IPv4 address and netmask of each up Wi-Fi/Ethernet interface (`en*` on macOS).
+fn lan_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut p = ifap;
+        while !p.is_null() {
+            let ifa = &*p;
+            p = ifa.ifa_next;
+            if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() || (*ifa.ifa_addr).sa_family as i32 != libc::AF_INET {
+                continue;
+            }
+            if ifa.ifa_flags & libc::IFF_UP as libc::c_uint == 0 {
+                continue;
+            }
+            let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy();
+            if !(name.starts_with("en") || name.starts_with("eth") || name.starts_with("wl")) {
+                continue;
+            }
+            let addr = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+            let mask = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+            out.push((Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)), Ipv4Addr::from(u32::from_be(mask.sin_addr.s_addr))));
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out
+}
+
+/// This Mac, or a device on the same Wi-Fi/Ethernet subnet.
+pub fn peer_allowed(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || lan_interfaces().iter().any(|(a, m)| u32::from(*a) & u32::from(*m) == u32::from(v4) & u32::from(*m))
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| peer_allowed(IpAddr::V4(v4))),
+    }
+}
+
+/// Host names a browser on the LAN legitimately uses: `<mac>.local`, an IP address, `localhost`.
+/// Anything else (e.g. `evil.example` resolving to our IP: DNS rebinding) is refused.
+pub fn host_allowed(host: &str) -> bool {
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c)) {
+        return false;
+    }
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => match host.rsplit_once(':') {
+            Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
+            _ => host,
+        },
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == "localhost" || (lower.ends_with(".local") && lower.len() > 6) || lower.parse::<IpAddr>().is_ok()
+}
+
+/// The Mac's Bonjour name (`my-mac.local`), stable across Wi-Fi address changes.
+fn bonjour_name() -> Option<String> {
+    let out = Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]).output().ok()?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+    (out.status.success() && !name.is_empty()).then(|| format!("{name}.local"))
+}
+
+pub struct Urls {
+    /// Preferred URL (Bonjour name), or the IP one if there is no Bonjour name.
+    pub main: String,
+    /// By IP address, if the Mac is on a Wi-Fi/Ethernet network.
+    pub ip: Option<String>,
+    pub on_lan: bool,
+}
+
+pub fn urls(port: u16) -> Urls {
+    let ip = lan_interfaces().first().map(|(a, _)| format!("http://{a}:{port}"));
+    let main = bonjour_name().map(|n| format!("http://{n}:{port}")).or_else(|| ip.clone()).unwrap_or(format!("http://localhost:{port}"));
+    Urls { on_lan: ip.is_some(), ip: ip.filter(|i| *i != main), main }
+}
+
+/// A QR code drawn with half blocks, dark on light whatever the terminal's colours.
+pub fn qr_text(data: &str) -> Option<String> {
+    let qr = qrcodegen::QrCode::encode_text(data, qrcodegen::QrCodeEcc::Low).ok()?;
+    let (n, border) = (qr.size(), 2);
+    let mut s = String::new();
+    let mut y = -border;
+    while y < n + border {
+        s.push_str("  \x1b[30;107m");
+        for x in -border..n + border {
+            s.push(match (qr.get_module(x, y), qr.get_module(x, y + 1)) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        s.push_str("\x1b[0m\n");
+        y += 2;
+    }
+    Some(s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Toggle: start / stop / status (used by the CLI)
+
+/// What the running server reports in `remote.state`.
+pub struct State {
+    pub pid: i32,
+    pub port: u16,
+    pub started: u64,
+    pub connected: usize,
+    pub until: Option<u64>,
+}
+
+fn is_running(paths: &Paths) -> bool {
+    let Ok(f) = OpenOptions::new().write(true).open(paths.remote_lock()) else { return false };
+    // The server holds an exclusive lock for its whole life.
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+}
+
+fn read_state(paths: &Paths) -> Option<State> {
+    let text = fs::read_to_string(paths.remote_state()).ok()?;
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix('=')));
+    Some(State {
+        pid: get("pid")?.parse().ok()?,
+        port: get("port")?.parse().ok()?,
+        started: get("started").and_then(|v| v.parse().ok()).unwrap_or(0),
+        connected: get("connected").and_then(|v| v.parse().ok()).unwrap_or(0),
+        until: fs::read_to_string(paths.remote_until()).ok().and_then(|v| v.trim().parse().ok()),
+    })
+}
+
+/// The running server's state, or None if remote access is off.
+pub fn status(paths: &Paths) -> Option<State> {
+    if is_running(paths) { read_state(paths) } else { None }
+}
+
+/// Turn remote access on: start `rt remote serve` in the background (if not already running)
+/// and wait until it listens. `until` sets or replaces the auto-off time. Returns true if it
+/// was already on.
+pub fn start(paths: &Paths, exe: &Path, port: u16, until: Option<u64>) -> io::Result<bool> {
+    paths.ensure()?;
+    let running = is_running(paths);
+    match until {
+        Some(t) => write_private(&paths.remote_until(), &format!("{t}\n"))?,
+        None if !running => remove_if_exists(&paths.remote_until()),
+        None => {}
+    }
+    if running {
+        return Ok(true);
+    }
+    let log = OpenOptions::new().create(true).append(true).open(paths.remote_log())?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["remote", "serve", "--port", &port.to_string()])
+        .env("RT_DIR", &paths.dir)
+        .env_remove("RT_SESSION")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid(); // survives the terminal window it was started from
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    for _ in 0..250 {
+        if read_state(paths).is_some_and(|s| s.pid == child.id() as i32) {
+            return Ok(false);
+        }
+        if child.try_wait()?.is_some() {
+            let log = fs::read_to_string(paths.remote_log()).unwrap_or_default();
+            let last = log.lines().last().unwrap_or("").to_string();
+            return Err(other(format!("the remote server stopped: {last}")));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err(other(format!("the remote server did not start (see {})", paths.remote_log().display())))
+}
+
+/// Turn remote access off. Returns the number of devices that were connected, or None if it
+/// was already off.
+pub fn stop(paths: &Paths) -> io::Result<Option<usize>> {
+    let state = status(paths);
+    if let Some(st) = &state {
+        unsafe { libc::kill(st.pid, libc::SIGTERM) };
+        for i in 0..150 {
+            if !is_running(paths) {
+                break;
+            }
+            if i == 100 {
+                unsafe { libc::kill(st.pid, libc::SIGKILL) };
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if is_running(paths) {
+            return Err(other(format!("the remote server (pid {}) did not stop", st.pid)));
+        }
+    }
+    for p in [paths.remote_state(), paths.remote_until(), paths.remote_pair()] {
+        remove_if_exists(&p);
+    }
+    Ok(state.map(|s| s.connected))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server
+
+struct Ctx {
+    paths: Paths,
+    exe: PathBuf,
+    port: u16,
+    started: u64,
+    active: AtomicUsize,
+    next_conn: AtomicU64,
+    /// Authenticated WebSocket connections: device token + a handle to disconnect it.
+    devices_online: Mutex<HashMap<u64, (String, TcpStream)>>,
+    /// Wrong pairing attempts against the current code: (code, count).
+    pair_failures: Mutex<(String, u32)>,
+}
+
+impl Ctx {
+    fn write_state(&self) {
+        let connected = lock(&self.devices_online).len();
+        let text = format!("pid={}\nport={}\nstarted={}\nconnected={connected}\n", std::process::id(), self.port, self.started);
+        if let Err(e) = write_private(&self.paths.remote_state(), &text) {
+            log!("cannot write {}: {e}", self.paths.remote_state().display());
+        }
+    }
+}
+
+/// Decrements the active-connection count when a handler ends.
+struct ActiveGuard(Arc<Ctx>);
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `rt remote serve`: run the server in the foreground until stopped or the auto-off time.
+pub fn serve(paths: &Paths, exe: &Path, port: u16) -> io::Result<()> {
+    paths.ensure()?;
+    unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    let lockfile = OpenOptions::new().create(true).truncate(false).write(true).open(paths.remote_lock())?;
+    if unsafe { libc::flock(lockfile.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(other("remote access is already on"));
+    }
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|e| other(format!("cannot listen on port {port}: {e}")))?;
+    let port = listener.local_addr()?.port();
+    let ctx = Arc::new(Ctx {
+        paths: paths.clone(),
+        exe: exe.to_path_buf(),
+        port,
+        started: now(),
+        active: AtomicUsize::new(0),
+        next_conn: AtomicU64::new(1),
+        devices_online: Mutex::new(HashMap::new()),
+        pair_failures: Mutex::new((String::new(), 0)),
+    });
+    keep_awake();
+    ctx.write_state();
+    log!("remote access on: port {port}, pid {}", std::process::id());
+
+    {
+        let ctx = ctx.clone();
+        thread::spawn(move || watchdog(ctx));
+    }
+    for conn in listener.incoming() {
+        let Ok(stream) = conn else { continue };
+        let Ok(peer) = stream.peer_addr() else { continue };
+        if !peer_allowed(peer.ip()) {
+            log!("refused {peer}: not on the local network");
+            continue;
+        }
+        if ctx.active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+            log!("refused {peer}: too many connections");
+            continue;
+        }
+        ctx.active.fetch_add(1, Ordering::SeqCst);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _guard = ActiveGuard(ctx.clone());
+            if let Err(e) = handle(&ctx, stream, peer)
+                && !matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) {
+                    log!("{peer}: {e}");
+                }
+        });
+    }
+    Ok(())
+}
+
+/// Hold a "no idle sleep" assertion for as long as this process lives.
+fn keep_awake() {
+    let caffeinate = Path::new("/usr/bin/caffeinate");
+    if caffeinate.exists() {
+        let pid = std::process::id().to_string();
+        let spawned = Command::new(caffeinate).args(["-i", "-w", &pid]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        if let Err(e) = spawned {
+            log!("caffeinate failed: {e} (the Mac may sleep while remote access is on)");
+        }
+    }
+}
+
+/// Auto-off time, and disconnecting devices that were forgotten (`rt remote forget`).
+fn watchdog(ctx: Arc<Ctx>) {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let until = fs::read_to_string(ctx.paths.remote_until()).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if until.is_some_and(|t| now() >= t) {
+            log!("remote access: time is up, turning off");
+            for p in [ctx.paths.remote_state(), ctx.paths.remote_until(), ctx.paths.remote_pair()] {
+                remove_if_exists(&p);
+            }
+            std::process::exit(0);
+        }
+        let tokens: Vec<String> = load_devices(&ctx.paths).into_iter().map(|d| d.token).collect();
+        for (token, stream) in lock(&ctx.devices_online).values() {
+            if !tokens.contains(token) {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
+fn handle(ctx: &Arc<Ctx>, stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    let _ = stream.set_nodelay(true);
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut w = stream;
+    let req = ws::read_request(&mut reader)?;
+    let host = req.header("host").unwrap_or("").to_string();
+    if !host_allowed(&host) {
+        log!("refused {peer}: unexpected host name {host:?}");
+        return ws::respond(&mut w, 421, "Misdirected Request", "text/plain", &[], b"unknown host name\n");
+    }
+    if req.method != "GET" {
+        return ws::respond(&mut w, 405, "Method Not Allowed", "text/plain", &[], b"method not allowed\n");
+    }
+    if req.path == "/ws" {
+        // Browsers always send Origin on WebSocket upgrades: it must be our own page.
+        let origin_ok = req.header("origin").is_some_and(|o| o.eq_ignore_ascii_case(&format!("http://{host}")));
+        if !origin_ok {
+            log!("refused websocket from {peer}: origin {:?}", req.header("origin").unwrap_or(""));
+            return ws::respond(&mut w, 403, "Forbidden", "text/plain", &[], b"forbidden origin\n");
+        }
+        if let Err(e) = ws::accept_upgrade(&mut w, &req) {
+            return ws::respond(&mut w, 400, "Bad Request", "text/plain", &[], format!("{e}\n").as_bytes());
+        }
+        return websocket(ctx, reader, w, peer);
+    }
+    match asset(&req.path) {
+        Some((content_type, body)) => {
+            let csp = format!(
+                "default-src 'self'; connect-src 'self' ws://{host}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+                 frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            );
+            ws::respond(&mut w, 200, "OK", content_type, &[("Content-Security-Policy", &csp), ("X-Frame-Options", "DENY")], &body)
+        }
+        None => ws::respond(&mut w, 404, "Not Found", "text/plain", &[], b"not found\n"),
+    }
+}
+
+/// The page's files, built into the binary. `RT_WEB_DIR` serves them from disk instead
+/// (handy while working on the page).
+fn asset(path: &str) -> Option<(&'static str, Cow<'static, [u8]>)> {
+    const JS: &str = "text/javascript; charset=utf-8";
+    const CSS: &str = "text/css; charset=utf-8";
+    let (name, content_type, embedded): (&str, &str, &'static [u8]) = match path {
+        "/" | "/index.html" => ("index.html", "text/html; charset=utf-8", include_bytes!("../web/index.html")),
+        "/app.js" => ("app.js", JS, include_bytes!("../web/app.js")),
+        "/app.css" => ("app.css", CSS, include_bytes!("../web/app.css")),
+        "/icon.svg" => ("icon.svg", "image/svg+xml", include_bytes!("../web/icon.svg")),
+        "/manifest.webmanifest" => ("manifest.webmanifest", "application/manifest+json", include_bytes!("../web/manifest.webmanifest")),
+        "/xterm.js" => ("vendor/xterm.js", JS, include_bytes!("../web/vendor/xterm.js")),
+        "/xterm.css" => ("vendor/xterm.css", CSS, include_bytes!("../web/vendor/xterm.css")),
+        "/addon-fit.js" => ("vendor/addon-fit.js", JS, include_bytes!("../web/vendor/addon-fit.js")),
+        _ => return None,
+    };
+    if let Some(dir) = std::env::var_os("RT_WEB_DIR") {
+        return fs::read(Path::new(&dir).join(name)).ok().map(|b| (content_type, Cow::Owned(b)));
+    }
+    Some((content_type, Cow::Borrowed(embedded)))
+}
+
+// ---------------------------------------------------------------------------------------------
+// One WebSocket connection = one page. Text frames from the page are commands
+// (`auth TOKEN`, `pair CODE NAME`, `list`, `attach ID ROWS COLS`, `new ROWS COLS`,
+// `resize ROWS COLS`, `detach`); binary frames are keyboard input. The server answers with
+// JSON text frames and forwards the session's output as binary frames.
+
+struct Attached {
+    sock: UnixStream,
+}
+
+struct Conn {
+    ctx: Arc<Ctx>,
+    id: u64,
+    peer: SocketAddr,
+    out: Arc<Mutex<TcpStream>>,
+    /// Bumped on every attach/detach; output from an older attachment is dropped.
+    generation: Arc<AtomicU64>,
+    attached: Option<Attached>,
+    device: Option<String>,
+}
+
+fn websocket(ctx: &Arc<Ctx>, mut reader: BufReader<TcpStream>, w: TcpStream, peer: SocketAddr) -> io::Result<()> {
+    reader.get_ref().set_read_timeout(Some(AUTH_TIMEOUT))?;
+    let out = Arc::new(Mutex::new(w));
+    let alive = Arc::new(AtomicBool::new(true));
+    {
+        let (out, alive) = (out.clone(), alive.clone());
+        thread::spawn(move || {
+            while alive.load(Ordering::SeqCst) {
+                thread::sleep(PING_EVERY);
+                if !alive.load(Ordering::SeqCst) || ws::write_frame(&mut *lock(&out), ws::OP_PING, b"").is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let mut c = Conn {
+        ctx: ctx.clone(),
+        id: ctx.next_conn.fetch_add(1, Ordering::SeqCst),
+        peer,
+        out: out.clone(),
+        generation: Arc::new(AtomicU64::new(0)),
+        attached: None,
+        device: None,
+    };
+    let result = c.run(&mut reader);
+    alive.store(false, Ordering::SeqCst);
+    c.detach();
+    if lock(&ctx.devices_online).remove(&c.id).is_some() {
+        ctx.write_state();
+        log!("device '{}' disconnected", c.device.as_deref().unwrap_or("?"));
+    }
+    let _ = lock(&out).shutdown(Shutdown::Both);
+    result
+}
+
+impl Conn {
+    fn send(&self, json: &str) -> io::Result<()> {
+        ws::write_text(&mut *lock(&self.out), json)
+    }
+
+    fn send_error(&self, msg: &str) -> io::Result<()> {
+        self.send(&format!(r#"{{"t":"error","msg":{}}}"#, json_str(msg)))
+    }
+
+    fn run(&mut self, r: &mut BufReader<TcpStream>) -> io::Result<()> {
+        let mut frames = ws::Reader::default();
+        loop {
+            match frames.read(r, MAX_MESSAGE)? {
+                Message::Close => {
+                    let _ = ws::write_frame(&mut *lock(&self.out), ws::OP_CLOSE, &[]);
+                    return Ok(());
+                }
+                Message::Ping(p) => ws::write_frame(&mut *lock(&self.out), ws::OP_PONG, &p)?,
+                Message::Binary(data) => {
+                    if let (Some(_), Some(a)) = (&self.device, &mut self.attached) {
+                        let _ = proto::write_frame(&mut a.sock, proto::INPUT, &data);
+                    }
+                }
+                Message::Text(line) => self.command(r, &line)?,
+            }
+        }
+    }
+
+    fn command(&mut self, r: &BufReader<TcpStream>, line: &str) -> io::Result<()> {
+        let mut words = line.split(' ');
+        let cmd = words.next().unwrap_or("");
+        if self.device.is_none() {
+            return match cmd {
+                "auth" => self.auth(r, words.next().unwrap_or("")),
+                "pair" => {
+                    let code = words.next().unwrap_or("").to_string();
+                    let name = words.collect::<Vec<_>>().join(" ");
+                    self.pair(r, &code, &name)
+                }
+                _ => self.send(r#"{"t":"denied","reason":"This device is not paired."}"#),
+            };
+        }
+        let mut num = || words.next().and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
+        match cmd {
+            "list" => {
+                let json = self.sessions_json();
+                self.send(&json)
+            }
+            "attach" => {
+                let target = num().to_string();
+                let (rows, cols) = (num(), num());
+                self.attach(false, &target, rows, cols)
+            }
+            "new" => {
+                let (rows, cols) = (num(), num());
+                self.attach(true, "", rows, cols)
+            }
+            "resize" => {
+                let (rows, cols) = (num(), num());
+                if let Some(a) = &mut self.attached {
+                    let _ = proto::write_frame(&mut a.sock, proto::RESIZE, &proto::resize_payload(rows, cols));
+                }
+                Ok(())
+            }
+            "detach" => {
+                self.detach();
+                Ok(())
+            }
+            _ => self.send_error(&format!("unknown command '{cmd}'")),
+        }
+    }
+
+    fn auth(&mut self, r: &BufReader<TcpStream>, token: &str) -> io::Result<()> {
+        let device = load_devices(&self.ctx.paths).into_iter().find(|d| !token.is_empty() && ct_eq(d.token.as_bytes(), token.as_bytes()));
+        match device {
+            Some(d) => self.authenticated(r, d.token, d.name),
+            None => {
+                log!("refused {}: unknown device token", self.peer);
+                self.send(r#"{"t":"denied","reason":"This device is no longer paired. Pair it again."}"#)
+            }
+        }
+    }
+
+    fn pair(&mut self, r: &BufReader<TcpStream>, code: &str, name: &str) -> io::Result<()> {
+        let paths = self.ctx.paths.clone();
+        let token = {
+            let mut fails = lock(&self.ctx.pair_failures);
+            let Some(expected) = current_pairing(&paths) else {
+                return self.send(r#"{"t":"denied","reason":"No pairing code is active. On the Mac, run: rt remote pair"}"#);
+            };
+            if fails.0 != expected {
+                *fails = (expected.clone(), 0);
+            }
+            if !ct_eq(normalize_code(code).as_bytes(), expected.as_bytes()) {
+                fails.1 += 1;
+                log!("wrong pairing code from {} ({}/{PAIR_MAX_FAILURES})", self.peer, fails.1);
+                if fails.1 >= PAIR_MAX_FAILURES {
+                    remove_if_exists(&paths.remote_pair());
+                    log!("pairing code cancelled after {PAIR_MAX_FAILURES} wrong attempts");
+                    return self.send(r#"{"t":"denied","reason":"Too many wrong codes: this code is cancelled. On the Mac, run: rt remote pair"}"#);
+                }
+                return self.send(r#"{"t":"denied","reason":"Wrong pairing code."}"#);
+            }
+            remove_if_exists(&paths.remote_pair()); // one device per code
+            let token = new_token()?;
+            let mut devices = load_devices(&paths);
+            let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+            let name = if name.trim().is_empty() { "Browser".to_string() } else { name.trim().to_string() };
+            devices.push(Device { token: token.clone(), created: now(), name: name.clone() });
+            save_devices(&paths, &devices)?;
+            log!("paired device '{name}' from {}", self.peer);
+            (token, name)
+        };
+        self.send(&format!(r#"{{"t":"paired","token":{}}}"#, json_str(&token.0)))?;
+        self.authenticated(r, token.0, token.1)
+    }
+
+    fn authenticated(&mut self, r: &BufReader<TcpStream>, token: String, name: String) -> io::Result<()> {
+        r.get_ref().set_read_timeout(Some(IDLE_TIMEOUT))?;
+        let handle = lock(&self.out).try_clone()?;
+        lock(&self.ctx.devices_online).insert(self.id, (token, handle));
+        self.ctx.write_state();
+        log!("device '{name}' connected from {}", self.peer);
+        let host = bonjour_name().unwrap_or_default();
+        self.send(&format!(r#"{{"t":"ready","device":{},"host":{}}}"#, json_str(&name), json_str(host.trim_end_matches(".local"))))?;
+        self.device = Some(name);
+        Ok(())
+    }
+
+    fn sessions_json(&self) -> String {
+        let reply = client::request(&self.ctx.paths, proto::LIST, "").unwrap_or_default();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let n = |v: Option<&&str>| v.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let items: Vec<String> = reply
+            .lines()
+            .filter_map(|l| l.strip_prefix("session\t"))
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .filter(|f| f.len() >= 7)
+            .map(|f| {
+                let (cols, rows) = f[3].split_once('x').unwrap_or(("0", "0"));
+                let cwd = match f[5].strip_prefix(&home) {
+                    Some(rest) if !home.is_empty() => format!("~{rest}"),
+                    _ => f[5].to_string(),
+                };
+                format!(
+                    r#"{{"id":{},"name":{},"windows":{},"remote":{},"cols":{},"rows":{},"running":{},"cwd":{},"age":{}}}"#,
+                    n(f.first()),
+                    json_str(f[1]),
+                    n(f.get(2)),
+                    n(f.get(7)),
+                    n(Some(&cols)),
+                    n(Some(&rows)),
+                    json_str(f[4]),
+                    json_str(&cwd),
+                    n(f.get(6))
+                )
+            })
+            .collect();
+        format!(r#"{{"t":"sessions","list":[{}]}}"#, items.join(","))
+    }
+
+    fn attach(&mut self, create: bool, target: &str, rows: u16, cols: u16) -> io::Result<()> {
+        self.detach();
+        let paths = &self.ctx.paths;
+        let attached = (|| -> io::Result<(UnixStream, u32, String)> {
+            let mut sock = if create {
+                client::connect_or_start(paths, &self.ctx.exe)?
+            } else {
+                client::connect(paths).map_err(|_| other("no sessions (rt is not running on the Mac)"))?
+            };
+            let req = AttachReq {
+                create,
+                kind: ClientKind::Remote,
+                rows,
+                cols,
+                target: target.to_string(),
+                name: String::new(),
+                cwd: std::env::var("HOME").unwrap_or_default(),
+                shell: pty::default_shell(),
+                env: web_env(),
+            };
+            proto::write_frame(&mut sock, proto::ATTACH, &req.encode())?;
+            let (ty, p) = proto::read_frame(&mut sock)?;
+            if ty != proto::ATTACHED {
+                return Err(other(String::from_utf8_lossy(&p)));
+            }
+            let mut d = Dec::new(&p);
+            Ok((sock, d.u32()?, d.str()?))
+        })();
+        let (sock, id, name) = match attached {
+            Ok(v) => v,
+            Err(e) => return self.send_error(&e.to_string()),
+        };
+        let reader = sock.try_clone()?;
+        let mine = {
+            let mut w = lock(&self.out);
+            let mine = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            ws::write_text(&mut *w, &format!(r#"{{"t":"attached","id":{id},"name":{}}}"#, json_str(&name)))?;
+            mine
+        };
+        log!("device '{}' attached to session {id}", self.device.as_deref().unwrap_or("?"));
+        let (out, generation) = (self.out.clone(), self.generation.clone());
+        thread::spawn(move || forward(reader, out, generation, mine, id));
+        self.attached = Some(Attached { sock });
+        Ok(())
+    }
+
+    fn detach(&mut self) {
+        if let Some(mut a) = self.attached.take() {
+            {
+                let _w = lock(&self.out);
+                self.generation.fetch_add(1, Ordering::SeqCst); // silence its output first
+            }
+            let _ = proto::write_frame(&mut a.sock, proto::DETACH, &[]);
+            let _ = a.sock.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Session → page: output as binary frames, size and exit as JSON.
+fn forward(mut sock: UnixStream, out: Arc<Mutex<TcpStream>>, generation: Arc<AtomicU64>, mine: u64, id: u32) {
+    let mut exited = false;
+    while let Ok((ty, data)) = proto::read_frame(&mut sock) {
+        let mut w = lock(&out);
+        if generation.load(Ordering::SeqCst) != mine {
+            return; // the page switched sessions
+        }
+        let sent = match ty {
+            proto::OUTPUT => ws::write_frame(&mut *w, ws::OP_BINARY, &data),
+            proto::SIZE => {
+                let mut d = Dec::new(&data);
+                let (rows, cols) = (d.u16().unwrap_or(0), d.u16().unwrap_or(0));
+                ws::write_text(&mut *w, &format!(r#"{{"t":"size","rows":{rows},"cols":{cols}}}"#))
+            }
+            proto::EXIT => {
+                exited = true;
+                let code = Dec::new(&data).i32().unwrap_or(0);
+                ws::write_text(&mut *w, &format!(r#"{{"t":"exit","id":{id},"code":{code}}}"#))
+            }
+            _ => Ok(()),
+        };
+        if sent.is_err() {
+            let _ = w.shutdown(Shutdown::Both); // page gone: end the connection
+            return;
+        }
+    }
+    let mut w = lock(&out);
+    if !exited && generation.load(Ordering::SeqCst) == mine {
+        let _ = ws::write_text(&mut *w, &format!(r#"{{"t":"detached","id":{id}}}"#));
+    }
+}
+
+/// Environment for sessions started from the page: the server's, as a browser terminal.
+fn web_env() -> Vec<String> {
+    let mut env: Vec<String> = client::current_env()
+        .into_iter()
+        .filter(|kv| {
+            let k = kv.split('=').next().unwrap_or("");
+            !matches!(k, "TERM" | "COLORTERM" | "TERM_PROGRAM" | "TERM_PROGRAM_VERSION" | "TERM_SESSION_ID" | "RT_SESSION") && !k.starts_with("ITERM_")
+        })
+        .collect();
+    env.push("TERM=xterm-256color".into());
+    env.push("COLORTERM=truecolor".into());
+    env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_names() {
+        for ok in ["my-mac.local:7681", "My-Mac.local", "192.168.1.20:7681", "localhost:7681", "127.0.0.1", "[::1]:7681"] {
+            assert!(host_allowed(ok), "{ok}");
+        }
+        for bad in ["", "evil.example:7681", "evil.example", "mac.local.evil.example", ".local", "a b.local", "x;y.local"] {
+            assert!(!host_allowed(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("90s"), Some(90));
+        assert_eq!(parse_duration("30m"), Some(1800));
+        assert_eq!(parse_duration("2h"), Some(7200));
+        assert_eq!(parse_duration("1h30m"), Some(5400));
+        assert_eq!(parse_duration("45"), Some(2700));
+        assert_eq!(parse_duration("0"), None);
+        assert_eq!(parse_duration("2x"), None);
+        assert_eq!(parse_duration(""), None);
+    }
+
+    #[test]
+    fn pairing_codes() {
+        let c = new_code().unwrap();
+        assert_eq!(c.len(), PAIR_LEN);
+        assert!(c.bytes().all(|b| PAIR_ALPHABET.contains(&b)));
+        assert_eq!(normalize_code(&format_code(&c).to_lowercase()), c);
+        assert!(ct_eq(b"abc", b"abc") && !ct_eq(b"abc", b"abd") && !ct_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn loopback_is_allowed_and_public_addresses_are_not() {
+        assert!(peer_allowed("127.0.0.1".parse().unwrap()));
+        assert!(peer_allowed("::1".parse().unwrap()));
+        assert!(!peer_allowed("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn qr_renders() {
+        let q = qr_text("http://my-mac.local:7681/#pair=ABCD2345").unwrap();
+        assert!(q.lines().count() > 10 && q.contains('█'));
+    }
+}

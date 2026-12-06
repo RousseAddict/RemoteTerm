@@ -48,6 +48,29 @@ impl Paths {
     pub fn installed_bin(&self) -> PathBuf {
         self.dir.join("bin").join("rt")
     }
+    /// Held by the remote-access server while it runs (`rt remote on`).
+    pub fn remote_lock(&self) -> PathBuf {
+        self.dir.join("remote.lock")
+    }
+    /// Written by the running remote server: pid, port, URLs, connected devices.
+    pub fn remote_state(&self) -> PathBuf {
+        self.dir.join("remote.state")
+    }
+    pub fn remote_log(&self) -> PathBuf {
+        self.dir.join("remote.log")
+    }
+    /// Paired devices (one per line: token, creation time, name). Private (0600).
+    pub fn remote_devices(&self) -> PathBuf {
+        self.dir.join("remote.devices")
+    }
+    /// The current one-time pairing code and its expiry.
+    pub fn remote_pair(&self) -> PathBuf {
+        self.dir.join("remote.pair")
+    }
+    /// Auto-off time (`rt remote on --for`), as a Unix timestamp.
+    pub fn remote_until(&self) -> PathBuf {
+        self.dir.join("remote.until")
+    }
     pub fn is_enabled(&self) -> bool {
         self.enabled_flag().exists()
     }

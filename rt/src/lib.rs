@@ -1,15 +1,18 @@
 //! remote-term (`rt`): a thin terminal session daemon.
 //!
 //! A background daemon owns the shells (one PTY per session) and mirrors each screen into a
-//! `vt100` model. Clients (a terminal window running `rt shell`, later a phone or a browser)
-//! attach over a Unix socket: they get a snapshot of the current screen, then the live stream.
+//! `vt100` model. Clients (a terminal window running `rt shell`, or a phone/browser through the
+//! remote server) attach over a Unix socket: they get a snapshot of the current screen, then the
+//! live stream.
 
 pub mod client;
 pub mod daemon;
 pub mod paths;
 pub mod proto;
 pub mod pty;
+pub mod remote;
 pub mod term;
+pub mod ws;
 
 use std::sync::{Mutex, MutexGuard};
 

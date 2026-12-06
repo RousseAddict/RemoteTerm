@@ -3,3 +3,6 @@ rt/target/
 
 # macOS
 .DS_Store
+
+# Browser test artefacts
+.playwright-mcp/

@@ -1,246 +1,13 @@
-//! End-to-end tests: real daemon binary, isolated RT_DIR + HOME, /bin/sh as the shell.
+//! End-to-end tests of the local core: real daemon binary, isolated RT_DIR + HOME, /bin/sh.
+mod common;
+
+use common::*;
 use rt::client;
-use rt::paths::Paths;
-use rt::proto::{self, AttachReq, ClientKind};
-use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use rt::proto;
+use std::fs;
+use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
-
-const BIN: &str = env!("CARGO_BIN_EXE_rt");
-const TIMEOUT: Duration = Duration::from_secs(10);
-
-struct TestEnv {
-    root: PathBuf,
-    home: PathBuf,
-    paths: Paths,
-}
-
-impl TestEnv {
-    fn new(tag: &str) -> TestEnv {
-        let mut base = std::env::temp_dir();
-        if base.as_os_str().len() > 60 {
-            base = PathBuf::from("/tmp"); // Unix socket paths are limited to ~104 bytes
-        }
-        let root = base.join(format!("rt-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("home")).unwrap();
-        TestEnv { paths: Paths::new(root.join("rt")), home: root.join("home"), root }
-    }
-
-    fn env(&self) -> Vec<String> {
-        vec![
-            format!("HOME={}", self.home.display()),
-            "SHELL=/bin/sh".into(),
-            "TERM=xterm-256color".into(),
-            "PATH=/usr/bin:/bin:/usr/sbin:/sbin".into(),
-            "PS1=$ ".into(),
-            format!("RT_DIR={}", self.paths.dir.display()),
-        ]
-    }
-
-    fn req(&self, create: bool, target: &str, rows: u16, cols: u16) -> AttachReq {
-        AttachReq {
-            create,
-            kind: ClientKind::Local,
-            rows,
-            cols,
-            target: target.into(),
-            name: String::new(),
-            cwd: self.home.display().to_string(),
-            shell: "/bin/sh".into(),
-            env: self.env(),
-        }
-    }
-
-    fn connect(&self) -> UnixStream {
-        client::connect_or_start(&self.paths, Path::new(BIN)).expect("daemon")
-    }
-
-    fn sessions(&self) -> Vec<String> {
-        client::request(&self.paths, proto::LIST, "")
-            .map(|r| r.lines().filter(|l| l.starts_with("session\t")).map(String::from).collect())
-            .unwrap_or_default()
-    }
-
-    fn wait_until(&self, what: &str, cond: impl Fn() -> bool) {
-        let end = Instant::now() + TIMEOUT;
-        while !cond() {
-            assert!(Instant::now() < end, "timeout waiting for: {what}");
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-}
-
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        if let Ok(r) = client::request(&self.paths, proto::LIST, "") {
-            if let Some(pid) = r.lines().next().and_then(|l| l.split('\t').nth(1)).and_then(|p| p.parse::<i32>().ok()) {
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-            }
-        }
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-/// Accumulates text from a byte channel and waits for needles.
-struct Output {
-    rx: Receiver<Vec<u8>>,
-    text: String,
-    closed: bool,
-}
-
-impl Output {
-    fn wait_for(&mut self, needle: &str) -> String {
-        let end = Instant::now() + TIMEOUT;
-        loop {
-            if let Some(i) = self.text.find(needle) {
-                let seen = self.text[..i + needle.len()].to_string();
-                self.text.drain(..i + needle.len());
-                return seen;
-            }
-            let left = end.saturating_duration_since(Instant::now());
-            match self.rx.recv_timeout(left) {
-                Ok(d) => self.text.push_str(&String::from_utf8_lossy(&d)),
-                Err(_) => panic!("timeout/closed waiting for {needle:?}; got: {:?}", self.text),
-            }
-        }
-    }
-    fn wait_closed(&mut self) {
-        let end = Instant::now() + TIMEOUT;
-        while !self.closed {
-            match self.rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                Ok(d) => self.text.push_str(&String::from_utf8_lossy(&d)),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => self.closed = true,
-                Err(_) => panic!("timeout waiting for close; got: {:?}", self.text),
-            }
-        }
-    }
-}
-
-/// A protocol-level client (stands in for a terminal window or a phone).
-struct Conn {
-    sock: UnixStream,
-    out: Output,
-    exit: std::sync::Arc<std::sync::Mutex<Option<i32>>>,
-}
-
-impl Conn {
-    fn attach(env: &TestEnv, req: AttachReq) -> Conn {
-        let mut sock = env.connect();
-        proto::write_frame(&mut sock, proto::ATTACH, &req.encode()).unwrap();
-        let (ty, p) = proto::read_frame(&mut sock).unwrap();
-        assert_eq!(ty, proto::ATTACHED, "attach failed: {}", String::from_utf8_lossy(&p));
-        let mut r = sock.try_clone().unwrap();
-        let (tx, rx) = channel();
-        let exit = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let exit2 = exit.clone();
-        thread::spawn(move || {
-            while let Ok((ty, data)) = proto::read_frame(&mut r) {
-                match ty {
-                    proto::OUTPUT => {
-                        if tx.send(data).is_err() {
-                            break;
-                        }
-                    }
-                    proto::EXIT => {
-                        *exit2.lock().unwrap() = Some(i32::from_be_bytes(data[..4].try_into().unwrap()));
-                    }
-                    _ => {}
-                }
-            }
-        });
-        Conn { sock, out: Output { rx, text: String::new(), closed: false }, exit }
-    }
-    fn send(&mut self, s: &str) {
-        proto::write_frame(&mut self.sock, proto::INPUT, s.as_bytes()).unwrap();
-    }
-    fn resize(&mut self, rows: u16, cols: u16) {
-        proto::write_frame(&mut self.sock, proto::RESIZE, &proto::resize_payload(rows, cols)).unwrap();
-    }
-    fn wait_for(&mut self, needle: &str) -> String {
-        self.out.wait_for(needle)
-    }
-}
-
-impl Drop for Conn {
-    /// Like a window closing: the socket goes away even though the reader thread holds a clone.
-    fn drop(&mut self) {
-        let _ = self.sock.shutdown(std::net::Shutdown::Both);
-    }
-}
-
-/// `rt` running inside a real PTY, like in a Terminal.app window.
-struct PtyProc {
-    master: OwnedFd,
-    child: Child,
-    out: Output,
-}
-
-impl PtyProc {
-    fn spawn(env: &TestEnv, args: &[&str], extra: &[(&str, &str)]) -> PtyProc {
-        let (mut m, mut s) = (0, 0);
-        let mut ws = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
-        assert_eq!(unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) }, 0);
-        let (master, slave) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
-        unsafe { libc::fcntl(m, libc::F_SETFD, libc::FD_CLOEXEC) };
-        let mut cmd = Command::new(BIN);
-        cmd.args(args).env_clear().current_dir(&env.home);
-        for kv in env.env() {
-            let (k, v) = kv.split_once('=').unwrap();
-            cmd.env(k, v);
-        }
-        for (k, v) in extra {
-            cmd.env(k, v);
-        }
-        cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
-            .stdout(Stdio::from(slave.try_clone().unwrap()))
-            .stderr(Stdio::from(slave));
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
-                Ok(())
-            });
-        }
-        let child = cmd.spawn().unwrap();
-        let mut reader = File::from(master.try_clone().unwrap());
-        let (tx, rx) = channel();
-        thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
-        PtyProc { master, child, out: Output { rx, text: String::new(), closed: false } }
-    }
-    fn send(&mut self, s: &str) {
-        File::from(self.master.try_clone().unwrap()).write_all(s.as_bytes()).unwrap();
-    }
-    /// Like resizing the window: the kernel sends SIGWINCH to the program in the PTY.
-    fn resize(&self, rows: u16, cols: u16) {
-        let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
-        assert_eq!(unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) }, 0);
-    }
-    fn wait_exit(&mut self) -> i32 {
-        let end = Instant::now() + TIMEOUT;
-        loop {
-            if let Some(st) = self.child.try_wait().unwrap() {
-                return st.code().unwrap_or(-1);
-            }
-            assert!(Instant::now() < end, "rt did not exit; output: {:?}", self.out.text);
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-}
+use std::time::Duration;
 
 #[test]
 fn rt_shell_runs_a_session_with_resize_and_exit() {
@@ -253,9 +20,7 @@ fn rt_shell_runs_a_session_with_resize_and_exit() {
     p.out.wait_for("id=[1]");
 
     p.resize(30, 100);
-    thread::sleep(Duration::from_millis(300));
-    p.send("echo \"S1:$(stty size):E\"\r");
-    p.out.wait_for("S1:30 100:E");
+    p.wait_shell_size("30 100");
 
     p.send("exit 3\r");
     assert_eq!(p.wait_exit(), 3, "rt shell should exit with the shell's code");
@@ -332,28 +97,22 @@ fn second_client_gets_snapshot_and_smallest_screen_wins() {
     let mut a = Conn::attach(&env, env.req(true, "", 24, 80));
     a.send("echo mark-$((40+2))\n");
     a.wait_for("mark-42");
-    a.send("echo \"S1:$(stty size):E\"\n");
-    a.wait_for("S1:24 80:E");
+    a.wait_shell_size("24 80");
 
     // A phone-sized client attaches: it sees the current screen right away.
     let mut b = Conn::attach(&env, env.req(false, "1", 40, 45));
     b.wait_for("mark-42");
 
     // Smallest screen wins: 45 columns (from b) x 24 rows (from a).
-    a.send("echo \"S2:$(stty size):E\"\n");
-    a.wait_for("S2:24 45:E");
+    a.wait_shell_size("24 45");
 
     // The phone rotates to landscape.
     b.resize(20, 90);
-    thread::sleep(Duration::from_millis(200));
-    a.send("echo \"S3:$(stty size):E\"\n");
-    a.wait_for("S3:20 80:E");
+    a.wait_shell_size("20 80");
 
     // The phone goes away: the window gets its full size back.
     drop(b);
-    thread::sleep(Duration::from_millis(300));
-    a.send("echo \"S4:$(stty size):E\"\n");
-    a.wait_for("S4:24 80:E");
+    a.wait_shell_size("24 80");
 
     a.send("exit\n");
     a.out.wait_closed();

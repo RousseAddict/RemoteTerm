@@ -4,7 +4,8 @@
 //! (`ATTACH`, `LIST`, `KILL`) whose payload starts with the protocol version.
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 1;
+/// v2: `SIZE` messages and 0x0 `RESIZE` (client in the background, doesn't count for sizing).
+pub const VERSION: u16 = 2;
 const MAX_FRAME: usize = 8 << 20;
 
 // client -> daemon
@@ -16,6 +17,8 @@ pub const SCREEN: u8 = 0x13;
 /// Type bytes into a session (as if from its keyboard).
 pub const SEND: u8 = 0x14;
 pub const INPUT: u8 = 0x20;
+/// `rows u16, cols u16`. 0x0 = this client is in the background: it no longer counts for the
+/// session size (a phone that locks must give the Mac its full window back).
 pub const RESIZE: u8 = 0x21;
 pub const DETACH: u8 = 0x22;
 // daemon -> client
@@ -24,6 +27,9 @@ pub const OUTPUT: u8 = 0x31;
 pub const EXIT: u8 = 0x32;
 pub const ERROR: u8 = 0x33;
 pub const REPLY: u8 = 0x34;
+/// The session's effective size (`rows u16, cols u16`), sent on attach and whenever it changes.
+/// Terminal windows ignore it; web clients size their terminal to it.
+pub const SIZE: u8 = 0x35;
 
 pub fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())

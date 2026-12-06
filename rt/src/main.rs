@@ -1,6 +1,6 @@
 use rt::client::{self, AttachEnd};
 use rt::paths::Paths;
-use rt::{daemon, proto, pty, term};
+use rt::{daemon, proto, pty, remote, term};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -20,6 +20,15 @@ Usage:
   rt send ID|NAME TEXT  Type TEXT into the session (escapes: \\r Enter, \\e Esc, \\t, \\n, \\xNN, \\\\)
   rt status             Show what is on
   rt enable | disable   Local toggle: new windows run inside rt, or plain shells
+
+Remote access (phone/browser on the same Wi-Fi; off by default):
+  rt remote on [--for 2h] [--port N]   Open http://<mac>.local:7681 and show a pairing QR code
+  rt remote off         Close the port and disconnect every device (sessions keep running)
+  rt remote pair        New one-time pairing code + QR code (valid 10 min, one device)
+  rt remote devices     List paired devices
+  rt remote forget N|all   Unpair a device (it is disconnected right away)
+  rt remote             Remote access status
+
   rt install            Copy this binary to ~/.rt/bin/rt
   rt daemon [--foreground]   (internal) run the session daemon
 
@@ -43,6 +52,7 @@ fn main() {
         "enable" => cmd_enable(&paths, true),
         "disable" => cmd_enable(&paths, false),
         "install" => cmd_install(&paths),
+        "remote" => cmd_remote(&paths, rest),
         "daemon" => match daemon::run(&paths, rest.iter().any(|a| a == "--foreground")) {
             Ok(()) => 0,
             Err(e) => {
@@ -182,12 +192,16 @@ fn cmd_ls(paths: &Paths) -> i32 {
         return 0;
     }
     let home = std::env::var("HOME").unwrap_or_default();
-    println!("{:<4} {:<12} {:<9} {:<8} {:<10} {:<6} CWD", "ID", "NAME", "WINDOWS", "SIZE", "RUNNING", "AGE");
+    println!("{:<4} {:<12} {:<9} {:<7} {:<8} {:<10} {:<6} CWD", "ID", "NAME", "WINDOWS", "REMOTE", "SIZE", "RUNNING", "AGE");
     for f in rows {
         let cwd = if !home.is_empty() && f[5].starts_with(&home) { format!("~{}", &f[5][home.len()..]) } else { f[5].to_string() };
         let windows = if f[2] == "0" { "detached".to_string() } else { f[2].to_string() };
+        let remote = match f.get(7) {
+            Some(n) if *n != "0" => n.to_string(),
+            _ => "-".to_string(),
+        };
         let age = human_age(f[6].parse().unwrap_or(0));
-        println!("{:<4} {:<12} {:<9} {:<8} {:<10} {:<6} {}", f[0], f[1], windows, f[3], f[4], age, cwd);
+        println!("{:<4} {:<12} {:<9} {:<7} {:<8} {:<10} {:<6} {}", f[0], f[1], windows, remote, f[3], f[4], age, cwd);
     }
     0
 }
@@ -299,7 +313,7 @@ fn cmd_status(paths: &Paths) -> i32 {
         }
         Err(_) => println!("daemon            : not running (starts with the first rt window)"),
     }
-    println!("remote access     : off (not available before M2)");
+    println!("remote access     : {}", remote_summary(paths));
     if let Some(id) = inside_session() {
         println!("this terminal     : rt session {id}");
     }
@@ -356,4 +370,187 @@ fn cmd_install(paths: &Paths) -> i32 {
             1
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote access
+
+fn remote_summary(paths: &Paths) -> String {
+    match remote::status(paths) {
+        None => "off".to_string(),
+        Some(st) => {
+            let urls = remote::urls(st.port);
+            let mut extra = vec![format!("{} connected", st.connected)];
+            if let Some(t) = st.until {
+                extra.push(format!("until {}", remote::local_time(t, "%H:%M")));
+            }
+            format!("ON  {}  ({})", urls.main, extra.join(", "))
+        }
+    }
+}
+
+fn cmd_remote(paths: &Paths, args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest = &args[args.len().min(1)..];
+    match sub {
+        "on" => remote_on(paths, rest),
+        "off" => match remote::stop(paths) {
+            Ok(Some(n)) => {
+                let devices = if n > 0 { format!(", {n} device{} disconnected", if n > 1 { "s" } else { "" }) } else { String::new() };
+                println!("Remote access is OFF: port closed{devices}. Sessions keep running.");
+                0
+            }
+            Ok(None) => {
+                println!("Remote access is already off.");
+                0
+            }
+            Err(e) => {
+                eprintln!("rt: {e}");
+                1
+            }
+        },
+        "pair" => match remote::status(paths) {
+            None => {
+                eprintln!("Remote access is off. `rt remote on` turns it on and shows a pairing code.");
+                1
+            }
+            Some(st) => match remote::new_pairing(paths) {
+                Ok(code) => {
+                    print_pairing(&remote::urls(st.port).main, &code);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("rt: {e}");
+                    1
+                }
+            },
+        },
+        "devices" => {
+            let devices = remote::load_devices(paths);
+            if devices.is_empty() {
+                println!("No paired devices. `rt remote on` shows a pairing code.");
+            }
+            for (i, d) in devices.iter().enumerate() {
+                println!("{:>2}. {:<28} paired {}", i + 1, d.name, remote::local_time(d.created, "%Y-%m-%d %H:%M"));
+            }
+            0
+        }
+        "forget" => {
+            let Some(which) = rest.first() else {
+                eprintln!("usage: rt remote forget N|all   (numbers from `rt remote devices`)");
+                return 2;
+            };
+            match remote::forget(paths, which) {
+                Ok(names) if names.is_empty() => {
+                    println!("No paired devices.");
+                    0
+                }
+                Ok(names) => {
+                    println!("Forgot: {} (disconnected if online).", names.join(", "));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("rt: {e}");
+                    1
+                }
+            }
+        }
+        "status" => {
+            println!("remote access: {}", remote_summary(paths));
+            let n = remote::load_devices(paths).len();
+            println!("paired devices: {n}{}", if n > 0 { " (`rt remote devices`)" } else { "" });
+            0
+        }
+        "serve" => {
+            let port = match parse_port(rest) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            match remote::serve(paths, &exe(), port) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("rt remote: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("rt: unknown remote command '{other}' (on, off, pair, devices, forget, status)");
+            2
+        }
+    }
+}
+
+fn parse_port(args: &[String]) -> Result<u16, i32> {
+    match args.iter().position(|a| a == "--port") {
+        None => Ok(remote::DEFAULT_PORT),
+        Some(i) => args.get(i + 1).and_then(|p| p.parse().ok()).ok_or_else(|| {
+            eprintln!("rt: --port needs a number");
+            2
+        }),
+    }
+}
+
+fn remote_on(paths: &Paths, args: &[String]) -> i32 {
+    let port = match parse_port(args) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let until = match args.iter().position(|a| a == "--for") {
+        None => None,
+        Some(i) => match args.get(i + 1).and_then(|d| remote::parse_duration(d)) {
+            Some(secs) => Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) + secs),
+            None => {
+                eprintln!("rt: --for needs a duration like 30m, 2h or 1h30m");
+                return 2;
+            }
+        },
+    };
+    let already = match remote::start(paths, &exe(), port, until) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("rt: could not turn remote access on: {e}");
+            return 1;
+        }
+    };
+    let Some(st) = remote::status(paths) else {
+        eprintln!("rt: the remote server stopped right away (see {})", paths.remote_log().display());
+        return 1;
+    };
+    let urls = remote::urls(st.port);
+    let limit = match st.until {
+        Some(t) => format!(" until {}", remote::local_time(t, "%H:%M")),
+        None => " (no time limit; add --for 2h to turn it off automatically)".to_string(),
+    };
+    println!("Remote access is {}{limit}", if already { "already ON" } else { "ON" });
+    println!();
+    println!("  On your iPhone, same Wi-Fi:  {}", urls.main);
+    if let Some(ip) = &urls.ip {
+        println!("  (or by address:             {ip})");
+    }
+    if !urls.on_lan {
+        println!("  Warning: no Wi-Fi/Ethernet network found; only this Mac can connect for now.");
+    }
+    let code = match remote::new_pairing(paths) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("rt: could not create a pairing code: {e}");
+            return 1;
+        }
+    };
+    print_pairing(&urls.main, &code);
+    let devices = remote::load_devices(paths).len();
+    println!("  Paired devices: {devices}    Turn off: rt remote off");
+    println!("  Plain HTTP, not encrypted: use it on your home Wi-Fi only.");
+    0
+}
+
+fn print_pairing(url: &str, code: &str) {
+    println!();
+    println!("  New device? Scan with the Camera app (one device, valid {} min):", remote::PAIR_TTL_SECS / 60);
+    if let Some(qr) = remote::qr_text(&format!("{url}/#pair={code}")) {
+        print!("{qr}");
+    }
+    println!("  or type this code on the page: {}", remote::format_code(code));
+    println!();
 }

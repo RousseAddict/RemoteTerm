@@ -9,6 +9,8 @@ publish = false
 # Both reviewed for M0 (build scripts, suspicious APIs, RustSec advisories) on 2026-12-05.
 libc = "0.2.191"
 vt100 = "0.18.1"
+# QR code for pairing a phone (Nayuki, no deps, forbids unsafe; reviewed 2026-12-05)
+qrcodegen = "=1.8.0"
 
 [profile.release]
 lto = true

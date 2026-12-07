@@ -6,3 +6,9 @@ rt/target/
 
 # Browser test artefacts
 .playwright-mcp/
+
+# iOS app (ios/): build credentials (BUILD_PASS, ACORN), Xcode output
+ios/.env.local
+DerivedData/
+xcuserdata/
+*.ipa

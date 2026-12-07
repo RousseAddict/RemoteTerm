@@ -630,14 +630,17 @@ fn asset(path: &str) -> Option<(&'static str, Cow<'static, [u8]>)> {
     const CSS: &str = "text/css; charset=utf-8";
     let (name, content_type, embedded): (&str, &str, &'static [u8]) = match path {
         "/" | "/index.html" => ("index.html", "text/html; charset=utf-8", include_bytes!("../web/index.html")),
+        "/compat.js" => ("compat.js", JS, include_bytes!("../web/compat.js")),
         "/app.js" => ("app.js", JS, include_bytes!("../web/app.js")),
         "/agent.js" => ("agent.js", JS, include_bytes!("../web/agent.js")),
         "/app.css" => ("app.css", CSS, include_bytes!("../web/app.css")),
         "/icon.svg" => ("icon.svg", "image/svg+xml", include_bytes!("../web/icon.svg")),
         "/manifest.webmanifest" => ("manifest.webmanifest", "application/manifest+json", include_bytes!("../web/manifest.webmanifest")),
-        "/xterm.js" => ("vendor/xterm.js", JS, include_bytes!("../web/vendor/xterm.js")),
+        // LEGACY(ios12): lowered to Safari 12 syntax (vendor/downlevel.sh); the as-published files sit
+        // next to them for review.
+        "/xterm.js" => ("vendor/safari12/xterm.js", JS, include_bytes!("../web/vendor/safari12/xterm.js")),
         "/xterm.css" => ("vendor/xterm.css", CSS, include_bytes!("../web/vendor/xterm.css")),
-        "/addon-fit.js" => ("vendor/addon-fit.js", JS, include_bytes!("../web/vendor/addon-fit.js")),
+        "/addon-fit.js" => ("vendor/safari12/addon-fit.js", JS, include_bytes!("../web/vendor/safari12/addon-fit.js")),
         _ => return None,
     };
     if let Some(dir) = std::env::var_os("RT_WEB_DIR") {

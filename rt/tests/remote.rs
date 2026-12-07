@@ -253,6 +253,8 @@ fn remote_access_toggles_the_port_and_serves_the_page() {
     assert!(head.contains("Content-Security-Policy: default-src 'self'"), "{head}");
     let (status, _, body) = http_get(port, &remote.host(), "/xterm.js");
     assert!(status.contains("200") && body.len() > 100_000);
+    assert!(!String::from_utf8_lossy(&body).contains("?."), "xterm.js must be the Safari 12 build");
+    assert!(http_get(port, &remote.host(), "/compat.js").0.contains("200"));
     assert!(http_get(port, &remote.host(), "/nope").0.contains("404"));
     // The QR code's upper-case link redirects to the page with the code in the #fragment.
     let (status, head, _) = http_get(port, &remote.host(), "/P/ABCD2345");

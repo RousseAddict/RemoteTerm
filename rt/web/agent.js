@@ -313,13 +313,14 @@ function renderAgentLive() {
   }
   const canTalk = !!c && !past;
   $('agent-compose').hidden = !canTalk;
+  if (!canTalk) openPlus(false);
   $('agent-readonly').hidden = canTalk;
   $('agent-readonly-text').textContent = past ? 'A past conversation (read-only).' : 'Claude is not running in this session.';
   $('agent-back').hidden = !past || !c;
   if (canTalk) {
     $('agent-stop').hidden = !(c.state === 'working' || c.state === 'needs');
-    $('agent-mode').textContent = modeName(c) || 'mode';
-    $('agent-text').placeholder = c.state === 'working' ? 'Reply… (Claude reads it after the current step)' : 'Reply to Claude… (dictation works)';
+    $('agent-mode-name').textContent = modeName(c) || 'Permission mode';
+    $('agent-text').placeholder = c.state === 'working' ? 'Reply (read after this step)…' : 'Reply to Claude…';
     renderReceipt();
   }
 }
@@ -493,7 +494,7 @@ function pickBuiltin(c) {
   if (c.term) {
     state.tab = 'term';
     show('session');
-    toast(`/${c.name} opens a dialog: answer it in the terminal`);
+    showToast(`/${c.name} opens a dialog: answer it in the terminal`);
   }
 }
 
@@ -519,19 +520,56 @@ $('cmds-backdrop').addEventListener('click', closeCommands);
 
 const PHOTO_MAX_SIDE = 2000;
 
+// LEGACY(ios12): before iOS 13.4 a canvas ignored a JPEG's EXIF rotation, so a photo taken upright on the iPhone
+// 5s (iOS 12) arrived sideways: read the tag (it sits in the first 64 KB) and turn it ourselves.
+const canvasFollowsExif = !!(window.CSS && CSS.supports && CSS.supports('image-orientation', 'from-image'));
+const EXIF_TURNS = { // orientation -> canvas transform for a w x h drawing
+  2: (w) => [-1, 0, 0, 1, w, 0], 3: (w, h) => [-1, 0, 0, -1, w, h], 4: (w, h) => [1, 0, 0, -1, 0, h],
+  5: () => [0, 1, 1, 0, 0, 0], 6: (w, h) => [0, 1, -1, 0, h, 0], 7: (w, h) => [0, -1, -1, 0, h, w], 8: (w) => [0, -1, 1, 0, 0, w],
+};
+
+async function exifOrientation(file) {
+  if (canvasFollowsExif || !/jpe?g/i.test(file.type)) return 1;
+  try {
+    const v = new DataView(await new Promise((ok, bad) => {
+      const r = new FileReader();
+      r.onload = () => ok(r.result);
+      r.onerror = bad;
+      r.readAsArrayBuffer(file.slice(0, 65536));
+    }));
+    if (v.getUint16(0) !== 0xffd8) return 1;
+    for (let p = 2; p + 10 < v.byteLength && v.getUint8(p) === 0xff; p += 2 + v.getUint16(p + 2)) {
+      if (v.getUint16(p) !== 0xffe1 || v.getUint32(p + 4) !== 0x45786966) continue; // APP1 "Exif"
+      const tiff = p + 10;
+      const little = v.getUint16(tiff) === 0x4949;
+      const ifd = tiff + v.getUint32(tiff + 4, little);
+      for (let i = 0, n = v.getUint16(ifd, little); i < n; i++) {
+        const entry = ifd + 2 + i * 12;
+        if (v.getUint16(entry, little) === 0x0112) return v.getUint16(entry + 8, little);
+      }
+      return 1;
+    }
+  } catch { /* truncated or odd file: draw it as it is */ }
+  return 1;
+}
+
 async function photoBase64(file) {
   try {
+    const turn = await exifOrientation(file);
     const url = URL.createObjectURL(file);
     const img = await new Promise((ok, bad) => { const i = new Image(); i.onload = () => ok(i); i.onerror = bad; i.src = url; });
     URL.revokeObjectURL(url);
     const scale = Math.min(1, PHOTO_MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.max(1, Math.round(img.naturalWidth * scale));
+    const h = Math.max(1, Math.round(img.naturalHeight * scale));
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    canvas.width = turn >= 5 ? h : w;
+    canvas.height = turn >= 5 ? w : h;
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = '#fff'; // transparent screenshots stay readable as JPEG
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    if (EXIF_TURNS[turn]) ctx.setTransform(...EXIF_TURNS[turn](w, h));
+    ctx.drawImage(img, 0, 0, w, h);
     const blob = await new Promise((ok) => canvas.toBlob(ok, 'image/jpeg', 0.85));
     if (blob) return blobBase64(blob);
   } catch { /* not decodable here: send the file as it is (the Mac checks it) */ }
@@ -573,7 +611,7 @@ $('photo-input').addEventListener('change', async () => {
     send(`upload ${id} ${b64}`);
   } catch {
     renderReceipt();
-    toast("This photo can't be sent (images only, 8 MB at most).");
+    showToast("This photo can't be sent (images only, 8 MB at most).");
   }
 });
 
@@ -663,6 +701,7 @@ function agentSend() {
   if (!t.value.trim()) return;
   sayTo(state.open, t.value);
   t.value = '';
+  openPlus(false);
   agentAutosize();
   const s = $('agent-scroll');
   s.scrollTop = s.scrollHeight;
@@ -671,6 +710,7 @@ function agentAutosize() {
   const t = $('agent-text');
   t.style.height = 'auto';
   t.style.height = `${Math.min(t.scrollHeight, window.innerHeight * 0.3)}px`;
+  $('agent-send').classList.toggle('empty', !t.value.trim()); // a dim arrow: nothing to send yet
 }
 $('agent-send').addEventListener('click', agentSend);
 $('agent-text').addEventListener('input', () => {
@@ -683,5 +723,24 @@ $('agent-text').addEventListener('keydown', (e) => {
 });
 $('agent-stop').addEventListener('click', () => { if (state.open !== null) send(`stop ${state.open}`); });
 $('agent-mode').addEventListener('click', () => { if (state.open !== null) confirmMode(state.open); });
+
+// The ＋ menu (commands, photo, permission mode, quick replies): kept off the screen so the
+// conversation gets the room, a small phone first. A press keeps the keyboard as it is; choosing
+// anything, sending, or touching anywhere else closes it.
+function openPlus(open) {
+  $('agent-plus-menu').hidden = !open;
+  $('agent-plus').classList.toggle('open', open);
+  $('agent-plus').setAttribute('aria-expanded', String(open));
+}
+onPress($('agent-plus'), (e) => {
+  e.preventDefault();
+  openPlus($('agent-plus-menu').hidden);
+});
+$('agent-plus-menu').addEventListener('click', (e) => { if (e.target.closest('button')) openPlus(false); });
+document.addEventListener(pointerEvents ? 'pointerdown' : 'touchstart', (e) => {
+  const menu = $('agent-plus-menu');
+  if (menu.hidden || menu.contains(e.target) || $('agent-plus').contains(e.target)) return;
+  openPlus(false);
+}, { capture: true, passive: true });
 $('step-close').addEventListener('click', closeStep);
 $('step-backdrop').addEventListener('click', closeStep);

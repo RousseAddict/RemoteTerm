@@ -11,6 +11,7 @@ const store = {
   del(k) { try { localStorage.removeItem(k); } catch { /* ignore */ } },
 };
 const isTouch = matchMedia('(pointer: coarse)').matches;
+const pointerEvents = 'PointerEvent' in window; // LEGACY(ios12): iOS 13+; iOS 12 (the iPhone 5s app) has touch events only
 const encoder = new TextEncoder();
 
 const state = {
@@ -49,7 +50,7 @@ const state = {
 // Terminal
 
 let fontSize = Number(store.get('rt.font')) || (window.innerWidth < 500 ? 12 : 14);
-const term = new Terminal({
+const terminal = new Terminal({
   fontFamily: 'Menlo, ui-monospace, "SF Mono", monospace',
   fontSize,
   scrollback: 5000,
@@ -58,17 +59,17 @@ const term = new Terminal({
   theme: { background: '#000000', foreground: '#e6e8ec', cursor: '#e6e8ec', selectionBackground: '#3a4a6b' },
 });
 const fit = new FitAddon.FitAddon();
-term.loadAddon(fit);
-term.open($('term'));
+terminal.loadAddon(fit);
+terminal.open($('term'));
 
-term.onData((d) => {
+terminal.onData((d) => {
   if (state.ctrl && d.length === 1) {
     d = ctrlChar(d);
     setCtrl(false);
   }
   sendInput(d);
 });
-term.onBinary((d) => sendBytes(Uint8Array.from(d, (c) => c.charCodeAt(0) & 255)));
+terminal.onBinary((d) => sendBytes(Uint8Array.from(d, (c) => c.charCodeAt(0) & 255)));
 
 function ctrlChar(c) {
   const code = c.toUpperCase().charCodeAt(0);
@@ -109,7 +110,7 @@ function scheduleFit() {
   let lastY = null, acc = 0, moved = false;
   const cellH = () => {
     const el = $('term').querySelector('.xterm-screen');
-    return el && term.rows ? el.getBoundingClientRect().height / term.rows : 16;
+    return el && terminal.rows ? el.getBoundingClientRect().height / terminal.rows : 16;
   };
   wrap.addEventListener('touchstart', (e) => {
     if (e.touches.length === 1) { lastY = e.touches[0].clientY; acc = 0; moved = false; }
@@ -125,12 +126,12 @@ function scheduleFit() {
     if (lines) {
       moved = true;
       acc -= lines * h;
-      if (term.buffer.active.type === 'alternate') {
-        const app = term.modes.applicationCursorKeysMode;
+      if (terminal.buffer.active.type === 'alternate') {
+        const app = terminal.modes.applicationCursorKeysMode;
         const key = lines > 0 ? (app ? '\x1bOB' : '\x1b[B') : (app ? '\x1bOA' : '\x1b[A');
         sendInput(key.repeat(Math.min(Math.abs(lines), 10)));
       } else {
-        term.scrollLines(lines);
+        terminal.scrollLines(lines);
       }
     }
     e.preventDefault();
@@ -146,7 +147,7 @@ function deviceName() {
   const ipad = /iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
   const dev = /iPhone/.test(ua) ? 'iPhone' : ipad ? 'iPad' : /Android/.test(ua) ? 'Android'
     : /Macintosh/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : 'Device';
-  const br = /Edg/.test(ua) ? 'Edge' : /CriOS|Chrome/.test(ua) ? 'Chrome' : /FxiOS|Firefox/.test(ua) ? 'Firefox'
+  const br = /rtapp\//.test(ua) ? 'app' : /Edg/.test(ua) ? 'Edge' : /CriOS|Chrome/.test(ua) ? 'Chrome' : /FxiOS|Firefox/.test(ua) ? 'Firefox'
     : /Safari/.test(ua) ? 'Safari' : 'Browser';
   const home = (navigator.standalone || matchMedia('(display-mode: standalone)').matches) ? ' (home screen)' : '';
   return `${dev} ${br}${home}`;
@@ -178,7 +179,7 @@ function connect() {
   };
   ws.onmessage = (ev) => {
     if (typeof ev.data !== 'string') {
-      if (state.session !== null) term.write(new Uint8Array(ev.data));
+      if (state.session !== null) terminal.write(new Uint8Array(ev.data));
       return;
     }
     let m;
@@ -257,49 +258,49 @@ function onMessage(m) {
       updateDocTitle();
       break;
     case 'answered':
-      toast(`Answered: ${m.label}`);
+      showToast(`Answered: ${m.label}`);
       break;
     case 'said':
       if (state.sent && state.sent.id === String(m.id)) state.sent.at = m.at;
       renderReceipt();
       break;
     case 'stopped':
-      toast('Stop sent (Esc)');
+      showToast('Stop sent (Esc)');
       break;
     case 'mode_changed':
-      toast('Mode switched: the chip updates in a moment');
+      showToast('Mode switched: the chip updates in a moment');
       break;
     case 'time':
       state.until = m.until;
       renderTimer();
-      toast(m.until ? `Remote access stays on until ${clockTime(m.until)}` : 'Remote access: no time limit');
+      showToast(m.until ? `Remote access stays on until ${clockTime(m.until)}` : 'Remote access: no time limit');
       break;
     case 'attached':
       state.session = m.id;
       state.attaching = false;
       if (state.open === 'new') state.open = m.id;
       state.lastSent = '';
-      term.reset();
+      terminal.reset();
       setTitle(m);
       sendSize(true);
       break;
     case 'size':
-      if (m.rows > 0 && m.cols > 0 && (m.rows !== term.rows || m.cols !== term.cols)) term.resize(m.cols, m.rows);
+      if (m.rows > 0 && m.cols > 0 && (m.rows !== terminal.rows || m.cols !== terminal.cols)) terminal.resize(m.cols, m.rows);
       break;
     case 'exit':
       if (m.id === state.session) {
-        toast(`Session ${m.id} ended${m.code ? ` (exit ${m.code})` : ''}`);
+        showToast(`Session ${m.id} ended${m.code ? ` (exit ${m.code})` : ''}`);
         leaveSession();
       }
       break;
     case 'detached':
       if (m.id === state.session) {
-        toast('The session closed');
+        showToast('The session closed');
         leaveSession();
       }
       break;
     case 'error':
-      toast(m.msg || 'Error');
+      showToast(m.msg || 'Error');
       renderReceipt(); // clears "Sending the photo…" if that failed
       if (state.attaching) { state.attaching = false; leaveSession(); } // the terminal couldn't be attached
       break;
@@ -367,7 +368,7 @@ function syncSession() {
 // A new session list while the session view is open.
 function sessionChanged() {
   if (state.open !== 'new' && !findSession(state.open)) {
-    toast('The session ended');
+    showToast('The session ended');
     leaveSession();
     return;
   }
@@ -396,7 +397,7 @@ function show(view) {
   $('back').hidden = !inSession;
   if (!inSession) {
     setTitle(null);
-    term.blur();
+    terminal.blur();
   } else {
     setTitle({ id: state.open });
     syncSession();
@@ -484,7 +485,8 @@ function rank(s) {
   const c = s.claude;
   if (!c) return 9;
   if (c.state === 'done') return state.seen.has(doneKey(s)) ? 4 : 2;
-  return { needs: 0, error: 1, working: 3, idle: 5 }[c.state] ?? 6;
+  const rank = { needs: 0, error: 1, working: 3, idle: 5 }[c.state];
+  return rank === undefined ? 6 : rank;
 }
 function sortedSessions() {
   return [...state.sessions].sort((a, b) => rank(a) - rank(b) || (a.claude && b.claude ? a.claude.since - b.claude.since : 0) || a.id - b.id);
@@ -580,9 +582,35 @@ function renderList() {
 function onLongPress(target, fn) {
   let timer = null;
   let fired = false;
-  target.addEventListener('pointerdown', () => { fired = false; timer = setTimeout(() => { fired = true; fn(); }, 550); });
-  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) target.addEventListener(ev, () => clearTimeout(timer));
+  let x0 = 0, y0 = 0;
+  const start = () => { fired = false; timer = setTimeout(() => { fired = true; fn(); }, 550); };
+  const cancel = () => clearTimeout(timer);
+  if (pointerEvents) {
+    target.addEventListener('pointerdown', start);
+    for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) target.addEventListener(ev, cancel);
+  } else {
+    // A scroll that starts on the target cancels it, as pointercancel does.
+    target.addEventListener('touchstart', (e) => { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; start(); }, { passive: true });
+    target.addEventListener('touchmove', (e) => {
+      const t = e.touches[0];
+      if (Math.abs(t.clientX - x0) > 10 || Math.abs(t.clientY - y0) > 10) cancel();
+    }, { passive: true });
+    for (const ev of ['touchend', 'touchcancel']) target.addEventListener(ev, cancel);
+  }
   target.addEventListener('click', (e) => { if (fired) { e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+}
+
+// A press that acts at once; handlers call preventDefault so the focus (and the keyboard) stays
+// where it is. Without pointer events a press is a touchend that didn't move: a row of buttons
+// can still be scrolled sideways, and preventDefault there also cancels the click and the blur.
+function onPress(target, fn) {
+  if (pointerEvents) return target.addEventListener('pointerdown', fn);
+  let x0 = 0, y0 = 0;
+  target.addEventListener('touchstart', (e) => { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; }, { passive: true });
+  target.addEventListener('touchend', (e) => {
+    const t = e.changedTouches[0];
+    if (Math.abs(t.clientX - x0) < 10 && Math.abs(t.clientY - y0) < 10) fn(e);
+  });
 }
 
 // --- Answer buttons (peek sheet and the approval bar in the terminal view)
@@ -599,7 +627,7 @@ function renderMenu(box, s) {
   for (const [key, label] of [...m.options, ['esc', 'Esc']]) {
     const btn = el('button', key === '1' ? 'yes' : key === 'esc' ? 'esc' : '', key === 'esc' ? 'Esc' : `${key} · ${label}`);
     const risky = danger && key !== 'esc' && /^yes/i.test(label);
-    btn.addEventListener('pointerdown', (e) => {
+    onPress(btn, (e) => {
       e.preventDefault();
       if (risky && btn.dataset.armed !== '1') {
         btn.dataset.armed = '1';
@@ -769,7 +797,7 @@ function renderQuickInto(box, textarea, target) {
   add.setAttribute('aria-label', 'Save the text as a quick reply');
   add.addEventListener('click', () => {
     const text = textarea.value.trim();
-    if (!text) return toast('Type a reply first, then ＋ saves it');
+    if (!text) return showToast('Type a reply first, then ＋ saves it');
     if (!custom.includes(text)) store.set('rt.quick', JSON.stringify([...custom, text]));
     renderQuick();
   });
@@ -908,7 +936,7 @@ function updateDocTitle() {
 
 // Sounds: iOS only lets a page play audio after a tap, so the context is created on the first one.
 let audio = null;
-document.addEventListener('pointerdown', () => {
+document.addEventListener(pointerEvents ? 'pointerdown' : 'touchend', () => {
   try {
     if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
     if (audio.state === 'suspended') audio.resume();
@@ -962,7 +990,7 @@ function pairMessage(text, bad) {
 }
 
 let toastTimer = null;
-function toast(text) {
+function showToast(text) {
   const el = $('toast');
   el.textContent = text;
   el.hidden = false;
@@ -985,8 +1013,8 @@ for (const [label, value] of KEYS) {
   b.textContent = label;
   if (label.length > 2) b.classList.add('wide');
   if (value === 'ctrl') b.id = 'ctrl';
-  // pointerdown + preventDefault: the terminal keeps focus (and the keyboard stays up).
-  b.addEventListener('pointerdown', (e) => {
+  // A press + preventDefault: the terminal keeps focus (and the keyboard stays up).
+  onPress(b, (e) => {
     e.preventDefault();
     if (value === 'ctrl') return setCtrl(!state.ctrl);
     let seq = value;
@@ -999,7 +1027,7 @@ for (const [label, value] of KEYS) {
 }
 
 function arrow(letter) {
-  return (term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + letter;
+  return (terminal.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + letter;
 }
 
 function setCtrl(on) {
@@ -1014,11 +1042,11 @@ function setCtrl(on) {
 // pile up. Here the field keeps what was typed on the current line; on every change we send
 // backspaces for what differs from what we already sent, then the new text. The field is
 // emptied whenever the terminal line changes some other way (Enter, a key-bar key, compose).
-const direct = $('direct');
+const directInput = $('direct');
 let directSent = '';
 
 function resetDirect() {
-  direct.value = '';
+  directInput.value = '';
   directSent = '';
 }
 
@@ -1040,8 +1068,8 @@ function syncDirect(value) {
   directSent = value;
 }
 
-direct.addEventListener('input', () => {
-  const value = direct.value;
+directInput.addEventListener('input', () => {
+  const value = directInput.value;
   const nl = value.indexOf('\n');
   if (nl < 0) return syncDirect(value);
   syncDirect(value.slice(0, nl)); // a dictated or pasted newline submits the line
@@ -1049,7 +1077,7 @@ direct.addEventListener('input', () => {
   resetDirect();
 });
 
-direct.addEventListener('keydown', (e) => {
+directInput.addEventListener('keydown', (e) => {
   if (e.isComposing) return;
   const arrows = { ArrowUp: 'A', ArrowDown: 'B', ArrowRight: 'C', ArrowLeft: 'D' };
   let seq = null;
@@ -1057,27 +1085,47 @@ direct.addEventListener('keydown', (e) => {
   else if (e.key === 'Escape') seq = '\x1b';
   else if (e.key === 'Tab') seq = e.shiftKey ? '\x1b[Z' : '\t';
   else if (e.ctrlKey && e.key.length === 1) seq = ctrlChar(e.key);
-  else if (e.key === 'Enter') { syncDirect(direct.value); seq = '\r'; }
-  else if (e.key === 'Backspace' && direct.value === '') seq = '\x7f'; // nothing left in the field
+  else if (e.key === 'Enter') { syncDirect(directInput.value); seq = '\r'; }
+  else if (e.key === 'Backspace' && directInput.value === '') seq = '\x7f'; // nothing left in the field
   if (seq === null) return;
   e.preventDefault();
   sendInput(seq);
   resetDirect();
 });
 
-const typingField = () => (isTouch ? direct : term.textarea);
+const typingField = () => (isTouch ? directInput : terminal.textarea);
 
-$('kbd').addEventListener('pointerdown', (e) => {
+// The keyboard button shows whether the keyboard is up. A browser only knows the focus; the iPhone
+// app (ios/) says when the keyboard really shows or hides (window.rtKeyboard), because a field can
+// keep the focus with the keyboard gone: after an app switch or a dialog, or when iOS refused a
+// focus() that no tap asked for.
+let nativeKeyboard = null; // true/false from the app, null in a browser
+const typingFocused = () => document.activeElement === directInput || document.activeElement === terminal.textarea;
+const keyboardUp = () => typingFocused() && nativeKeyboard !== false;
+function syncKbdButton() {
+  const on = keyboardUp();
+  $('kbd').classList.toggle('on', on);
+  $('kbd').setAttribute('aria-pressed', String(on));
+}
+window.rtKeyboard = (shown) => {
+  nativeKeyboard = !!shown;
+  syncKbdButton();
+  layout(); // the app has just resized the page
+};
+
+onPress($('kbd'), (e) => {
   e.preventDefault();
   const el = typingField();
   if (!el) return;
-  if (document.activeElement === el) el.blur();
-  else { resetDirect(); el.focus(); }
+  if (keyboardUp()) { document.activeElement.blur(); return; }
+  if (document.activeElement === el) el.blur(); // focused but no keyboard: a fresh focus brings it up
+  resetDirect();
+  el.focus();
 });
-for (const el of [direct, term.textarea]) {
+for (const el of [directInput, terminal.textarea]) {
   if (!el) continue;
-  el.addEventListener('focus', () => { $('kbd').classList.add('on'); $('kbd').setAttribute('aria-pressed', 'true'); });
-  el.addEventListener('blur', () => { $('kbd').classList.remove('on'); $('kbd').setAttribute('aria-pressed', 'false'); });
+  el.addEventListener('focus', syncKbdButton);
+  el.addEventListener('blur', syncKbdButton);
 }
 
 $('compose-btn').addEventListener('click', () => {
@@ -1106,7 +1154,7 @@ function sendCompose() {
   const ta = $('compose-text');
   const text = ta.value.replace(/\r\n?/g, '\n');
   if (text) {
-    if (text.includes('\n')) sendInput(term.modes.bracketedPasteMode ? `\x1b[200~${text}\x1b[201~` : text.replace(/\n/g, '\r'));
+    if (text.includes('\n')) sendInput(terminal.modes.bracketedPasteMode ? `\x1b[200~${text}\x1b[201~` : text.replace(/\n/g, '\r'));
     else sendInput(text);
     setTimeout(() => sendInput('\r'), 120);
   } else {
@@ -1125,7 +1173,7 @@ document.addEventListener('click', (e) => { if (!$('menu').contains(e.target) &&
 function setFont(size) {
   fontSize = Math.max(8, Math.min(22, size));
   store.set('rt.font', String(fontSize));
-  term.options.fontSize = fontSize;
+  terminal.options.fontSize = fontSize;
   scheduleFit();
 }
 $('font-down').addEventListener('click', () => setFont(fontSize - 1));

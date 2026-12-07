@@ -1,0 +1,182 @@
+# iOS app for the iPhone 5s (iOS 12): reference
+
+`ios/` is a native wrapper around the rt page, built to run well on an iPhone 5s (A7, 1 GB RAM,
+4" 320×568 screen, iOS 12.5.7) and on every later iPhone. Same pipeline as a sibling app: hand-written
+Xcode project, built on build-mac by `ios/build.sh`, ad-hoc signed, sideloaded. This file is the "why";
+the app's sources carry no comments (a sibling app's rule), except `LEGACY(ios12)` markers.
+
+Status 2026-12-06: built and verified on build-mac (Xcode 13.2.1, SDK 15.2) and in the iOS 15.2
+simulator on an iPhone SE (1st gen) profile, i.e. the 5s screen. **Not yet run on the 5s itself**
+(see §8).
+
+## 1. What it is, and why a wrapper
+
+The app is one `WKWebView` showing the page the Mac already serves (`rt remote on`), plus what a
+browser tab can't do well on a 4" screen. The page stays the single client: no protocol, terminal
+emulator or Claude logic is duplicated in the app, so every page feature reaches the app for free.
+(The plan's M6 native app with SwiftTerm/APNs is still possible later; SwiftTerm needs iOS 13.)
+
+What the app adds over Safari / a home-screen web app:
+
+| | Why it matters on the 5s |
+|---|---|
+| No browser chrome, no keyboard accessory bar ("‹ › Done") | 44 pt more terminal on a 568 pt screen |
+| The web view shrinks above the keyboard | iOS 12 has no `visualViewport`: in Safari the page can't tell where the keyboard is |
+| `confirm()`/`alert()` as native dialogs | WKWebView drops them otherwise (`confirm` returns false): Forget device, mode switch, no time limit |
+| Reload when iOS kills the web process | on 1 GB the WebContent process is killed in the background; without this the screen stays white (a second kill within 10 s shows the error screen instead of looping) |
+| QR pairing in the app | the Camera app would open Safari, not the app |
+| Native error screen | "Could not reach 192.168.1.20:7681…" instead of a blank page |
+| Page errors reported | errors before the page's `load` show a red banner (the first error, i.e. the cause, plus a count of the others) and go to the system log (`page error: …`) |
+
+## 2. Lightweight: Objective-C, not Swift
+
+Measured on a sibling app: Xcode 13.2.1 embeds 20 Swift runtime dylibs even at a 12.2 floor (66 MB
+IPA). Objective-C embeds nothing. Result, Release build:
+
+| | |
+|---|---|
+| IPA | **64 KB** |
+| `.app` | 236 KB (binary 164 KB, of which 31 KB machine code; rest is 16 KB page alignment + symbols) |
+| Links | UIKit, WebKit, AVFoundation, Foundation, libobjc, libSystem: all in the OS shared cache |
+| Third-party code | none |
+
+`build.sh` asserts: arm64 only, minos 12.2, no `Frameworks/`, nothing linked outside
+`/System/Library` and `/usr/lib`.
+
+## 3. The page had to change for iOS 12, not just the app
+
+iOS 12.2+ runs Safari 12.1's WebKit. As served before, the page was a **blank screen** there:
+
+1. **xterm.js 6 is ES2021+** (optional chaining, `??`, `??=`, class static blocks): a parse error,
+   so nothing runs. Fixed by `rt/web/vendor/downlevel.sh`: esbuild `--target=safari12` lowers the
+   syntax of the vendored 6.0.0 (+ fit addon) into `vendor/safari12/`, which the server now serves to
+   everyone. Same code, +1.6 % size (128 KB gzip vs 120). The originals stay next to it for review.
+   esbuild was not downloaded: the 0.25.12 binary already installed in another project was checked
+   byte-identical to the registry tarball (sha256 `bd09e65a…`) before use.
+2. **Runtime APIs** xterm.js and the page call that Safari 12.1 lacks: `rt/web/compat.js`, loaded
+   first, feature-detected (no-op on modern browsers): `Element.replaceChildren` (xterm's DOM
+   renderer redraws every row with it), `MediaQueryList.addEventListener`, `WeakRef` (strong-ref
+   stand-in), `Promise.allSettled`, `String.matchAll`.
+3. **Flexbox `gap`** (Safari 14.1): compat.js rebuilds the spacing with margins from the page's
+   own rules (29 rules), in a sheet inserted *before* the page CSS so authored margins (e.g.
+   `margin-left: auto`) still win.
+4. **Pointer events** (iOS 13): the key bar, approval buttons, keyboard button, long presses and the
+   audio unlock used `pointerdown`. `app.js` now has `onPress()`: pointer events when they exist, else
+   a touchend that didn't move (keeps the row scrollable sideways; `preventDefault` there keeps the
+   focus, so the keyboard stays up).
+5. CSS: `inset` (Safari 14.1) replaced by top/right/bottom/left; `-webkit-sticky`;
+   `-webkit-overflow-scrolling: touch` on the sideways button rows (no inertia without it on iOS 12).
+6. Photos: before iOS 13.4 a canvas ignored EXIF rotation, so photos taken upright arrived sideways.
+   `agent.js` reads the orientation tag and turns the canvas itself (only where the browser lacks
+   `image-orientation`).
+7. One `??` in app.js (a parse error on its own).
+8. **Element ids shadowed by top-level names.** Old WebKit makes every element id a
+   non-configurable property of `window`, so `const direct` next to `<textarea id="direct">` is a
+   SyntaxError at script start ("Can't create duplicate variable that shadows a global property")
+   and the whole of app.js never runs: the only visible symptom is a later script failing with
+   `Can't find variable: $`. Modern browsers moved these to a prototype object, so nothing else
+   catches it. Renamed `term` → `terminal`, `direct` → `directInput`, `toast` → `showToast`
+   (2026-12-07); the check now refuses a top-level name equal to an id or name in index.html.
+
+**Guard:** `rt/web/safari12-check.mjs` parses every served script as ES2019 (what Safari 12.1
+parses; it also rejects regex lookbehind), refuses top-level names equal to element ids, flags newer
+APIs in the page's own code and CSS Safari 12 drops. `ios/build.sh` runs it before every build. Run it after any change under `rt/web/`:
+
+```sh
+ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
+```
+
+(acorn 8.x is pure JS without dependencies; any copy already on the machine works.)
+
+## 4. Native details worth knowing
+
+- **ATS**: `NSAllowsArbitraryLoadsInWebContent` only. All traffic is web content (the server is
+  plain HTTP on the LAN, later HTTPS by name), so the app needs no broader exception. Never add
+  `NSAllowsArbitraryLoads` next to it: since iOS 10 the narrower key makes the broad one ignored
+  anyway.
+- **Addresses**: `192.168.1.20:7681`, `mac.local:7681`, `http://…`, or the pairing link itself
+  (the QR code is all upper case: `HTTP://MAC.LOCAL:7681/P/CODE`). Scheme and host are lower-cased,
+  port 7681 is added when missing, and only the origin is saved (`server` in user defaults). The
+  pairing code is used once and never stored; the page keeps its token in localStorage (persistent
+  `WKWebsiteDataStore.defaultDataStore`).
+- **Navigation**: only the saved origin (and `about:`/`blob:`/`data:`) loads inside the app; any
+  other link opens in Safari. `window.open` (xterm's link handler) goes through a throwaway popup
+  web view so the URL can be caught and handed to Safari.
+- **Status codes**: an HTTP error on the page itself shows the native screen (421 = the Mac
+  refused the host name: use its IP or `.local` name).
+- **Keyboard**: the accessory bar is removed by giving WebKit's private `WKContent…` view a runtime
+  subclass whose `inputAccessoryView` is nil (the approach Ionic/Cordova ship). If a future iOS
+  renames the class, the bar simply comes back; nothing breaks. The frame is shrunk on
+  `UIKeyboardWillChangeFrameNotification`. The page never scrolls as a whole (fixed layout), so the
+  app pins the web view's `contentOffset` at zero (KVO): iOS 12 WebKit otherwise leaves the page
+  scrolled up after the keyboard closes, with an empty band at the bottom.
+- **Keyboard state for the page**: after each keyboard change (and on load) the app calls
+  `window.rtKeyboard(true|false)`. The page's keyboard button then follows the real keyboard rather
+  than the focus: on iOS 12 a field keeps the focus with the keyboard gone (app switch, native
+  dialog, a `focus()` iOS refused), and a tap must then bring the keyboard back, not "close" it.
+  In a browser `rtKeyboard` is never called and the focus decides, as before.
+- **User agent**: `… Mobile/15E148 rtapp/1.0`; the page shows the device as "iPhone app".
+- **Menu**: a three-finger long press: Reload, Scan a pairing QR code, Change Mac.
+- **Entitlements** (`RemoteTerm.entitlements`, device builds only): `application-identifier` and
+  `get-task-allow`. The latter lets Safari's Web Inspector (Develop menu) attach to the page on the
+  5s, which is the way to debug iOS 12-only page problems. Simulator builds are signed without
+  entitlements: simulator apps run on the Mac's kernel, where `application-identifier` is restricted
+  and launchd refuses to spawn them (error 153).
+- **Privacy strings**: camera (QR scan, and "Take Photo" from the page's photo picker, which
+  crashes the app without it), photo library, local network (iOS 14+). `PrivacyInfo.xcprivacy`
+  declares `UserDefaults` (CA92.1) for a future TestFlight build.
+- **Launch screen**: literal `#0f1115`, the page's background, so there is no white flash. Without
+  a launch storyboard the 5s would run the app letterboxed in a 320×480 window.
+
+## 5. Build
+
+```sh
+cd ios
+./build.sh                                   # page check, sync + Debug build on build-mac -> ~/Desktop/RemoteTerm.ipa
+CONFIGURATION=Release ./build.sh             # what goes on the phone
+SDK=iphonesimulator ARCHS=x86_64 ./build.sh  # simulator build (build-mac is Intel)
+```
+
+`ios/.env.local` (gitignored, 0600): `BUILD_PASS=…` (build-mac's password, as in a sibling app) and
+`ACORN=…`. build-mac is only a build slave (`~/Documents/RemoteTerm`), re-synced on every run.
+
+## 6. Install on the 5s
+
+The IPA is ad-hoc signed, like a sibling app's: the jailbroken 5s needs AppSync Unified. Then either
+Filza (open the IPA) or over USB: `ideviceinstaller -i ~/Desktop/RemoteTerm.ipa`.
+
+**The Mac must serve the new page first**: the app shows whatever page the Mac serves. After
+`cargo build --release` in `rt/`: `rt install`, then `rt remote off && rt remote on`. An older
+server still serves the ES2021 xterm.js, and the app shows the red "page failed to start" banner.
+
+## 7. Migration (`LEGACY(ios12)`)
+
+`grep -rn "LEGACY(ios12)" ios rt/web rt/src` is the whole surface: pre-UIScene app delegate,
+`UIActivityIndicatorViewStyleWhite`, the keyboard-driven frame shrink (the page can follow
+`visualViewport` from iOS 13), `compat.js`, the pointer-event fallback, the EXIF turn, and the
+Safari 12 xterm build. Once the 5s is retired: delete those and serve `vendor/xterm.js` again.
+
+Not legacy, keep: Objective-C (no runtime to embed on any Xcode), the native dialogs, the
+web-process reload, the accessory bar removal, the error screen, QR pairing.
+
+## 8. Verified, and what is left for the device
+
+Verified:
+- Build: zero warnings with `CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE`, so the compiler
+  checked that no API newer than iOS 12.2 is called unguarded; arm64, minos 12.2, no Frameworks/,
+  64 KB IPA (Release).
+- Simulator (iOS 15.2, iPhone SE 1st gen = 320×568): first-run screen, pairing with the upper-case
+  QR link, session list under the status bar, error screen for an unreachable Mac, saved pairing
+  after relaunch, page bridge reporting `load` and no error.
+- Page in Chromium at 320×568 with touch and the iOS 12-missing APIs deleted (`PointerEvent`,
+  `replaceChildren`, `WeakRef`, `visualViewport`, `allSettled`, `matchAll`): polyfills used,
+  pairing, terminal rendering, typing, key bar by touch with the focus kept, no errors. Same flow
+  with the modern APIs. Flex-gap rules and the EXIF parser checked separately.
+- `cargo test`: 61 tests pass; the server test now checks that `/xterm.js` is the Safari 12 build.
+
+Not testable without the 5s (no iOS 12 simulator runtime on build-mac; the 5s was not connected):
+real Safari 12.1 parsing/rendering, keyboard show/hide and the frame shrink, accessory bar removal,
+`focus()` from a touchend raising the keyboard, QR scanning, EXIF on a real camera photo, DOM
+renderer speed on the A7, the page's `visibilitychange` when the app goes to the background.
+If something fails there, the red banner or `idevicesyslog | grep "page "` shows the page error,
+and Safari's Web Inspector can attach (get-task-allow).

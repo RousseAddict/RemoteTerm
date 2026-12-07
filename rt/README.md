@@ -96,6 +96,10 @@ tricks can't reach it. The server is a separate process (`rt remote serve`): the
 the network. While remote access is on, the Mac doesn't idle-sleep (`caffeinate -i`; closing the lid still
 sleeps it). Encryption and access from anywhere come in M4.
 
+**iPhone app** (also for an iPhone 5s on iOS 12): `ios/` wraps this page in a 64 KB native app (no browser
+bars, keyboard-aware layout, QR pairing, native dialogs). Build and install: `docs/IOS-APP.md`. The page itself
+runs on iOS 12.2+ (Safari 12.1) too: keep it that way with `web/safari12-check.mjs` (below).
+
 ## Claude Code: see and answer from the phone (M3)
 
 ```sh
@@ -126,19 +130,20 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   ⊘ for a step you refused or stopped, the answer to a question, a sub-agent's result), slash commands, turn
   lengths and Claude Code's own recap when you come back. **Tap a step** for its details: the command and its
   output, the edit's diff, the question and its answer (fetched on tap, capped, never stored on the phone).
-  What Claude is doing right now and the question it waits on (with its options) sit at the bottom; the reply
-  box, quick replies, Stop and the mode chip are docked under it. New steps appear within a second; *Load
+  What Claude is doing right now and the question it waits on (with its options) sit at the bottom; under it,
+  one row: **＋**, the reply box, **↑** (send), and **Stop** while Claude works. **＋** opens the rest: slash
+  commands, photo, the permission mode (Shift+Tab) and the quick replies (your own too: type, then ＋). New steps appear within a second; *Load
   earlier* reads further back (the tab starts with the last 1 MB of the conversation). After `/clear` it follows
   the new conversation. **History** lists the project's other conversations (Claude Code's titles, newest
   first) and opens one read-only; *Back to the current conversation* returns. Alerts for the live session keep
   coming while you read an old one.
-- **`/` in the Agent tab** (or typing `/` first in the reply box) opens the slash-command picker: Claude
+- **＋ › Commands and skills** in the Agent tab (or typing `/` first in the reply box) opens the slash-command picker: Claude
   Code's useful built-ins (`/compact`, `/clear`, `/init`, `/context`, `/usage`, `/model`, `/resume`, `/rewind`,
   `/status`, `/export`, `/permissions`) and the skills this Claude offers (read from the list Claude Code records
   at the start of each conversation, names as you'd type them, e.g. `plugin-dev:create-plugin`), searchable.
   Skills and `/compact` go into the reply box so you can add instructions; `/clear` asks first; commands that
   open a dialog in Claude Code (`/model`, `/context`…) are sent and the Terminal tab opens to answer it.
-- **Photo button** (camera icon) in the Agent tab: take a photo or pick one (a screenshot of a bug, a sketch,
+- **＋ › Photo for Claude** in the Agent tab: take a photo or pick one (a screenshot of a bug, a sketch,
   a whiteboard). The page shrinks it to a JPEG of at most 2000 px, the Mac saves it in `~/.rt/uploads/`
   (readable only by you, deleted after 7 days), and the reply box gets "Look at ~/.rt/uploads/….jpg: " for your
   question; Claude opens it with its Read tool. `rt claude install` adds one narrow rule,
@@ -216,6 +221,10 @@ Binary: ~1.4 MB (the web page and xterm.js are built in). `rt hook` takes a few 
 ## Development
 
 - `RT_WEB_DIR=$PWD/web rt remote serve --port 7690` serves the page from disk (edit and reload, no rebuild).
+- The page must keep running on iOS 12 (the iPhone 5s app): after editing `web/`, run
+  `ACORN=…/acorn/dist/acorn.js node web/safari12-check.mjs` (ES2019 syntax only, no newer APIs in the page's own
+  code, no CSS Safari 12 drops). `web/compat.js` holds the polyfills; xterm.js is served from
+  `web/vendor/safari12/` (`web/vendor/downlevel.sh`). Details: `docs/IOS-APP.md`.
 - `cargo test` runs 61 tests (≈40 s; sessions use `/bin/dash`, see below): 31 unit tests (SHA-1/base64 both ways/WebSocket framing, JSON, host names, pairing
   codes, QR, hook summaries, choice-menu detection, settings install/uninstall incl. the photo rule, and the transcript reader on
   real recorded transcripts in `tests/fixtures/`), 11 end-to-end tests of the local

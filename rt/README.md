@@ -100,6 +100,7 @@ sleeps it). Encryption and access from anywhere come in M4.
 
 ```sh
 rt claude install      # once: adds rt's hook to ~/.claude/settings.json (your original kept as settings.json.rt-backup)
+                       # and the rule Read(~/.rt/uploads/**) so Claude can open the photos you send (see below)
 ```
 
 Every Claude started afterwards inside an rt session reports what it's doing:
@@ -135,6 +136,12 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   at the start of each conversation, names as you'd type them, e.g. `plugin-dev:create-plugin`), searchable.
   Skills and `/compact` go into the reply box so you can add instructions; `/clear` asks first; commands that
   open a dialog in Claude Code (`/model`, `/context`…) are sent and the Terminal tab opens to answer it.
+- **Photo button** (camera icon) in the Agent tab: take a photo or pick one (a screenshot of a bug, a sketch,
+  a whiteboard). The page shrinks it to a JPEG of at most 2000 px, the Mac saves it in `~/.rt/uploads/`
+  (readable only by you, deleted after 7 days), and the reply box gets "Look at ~/.rt/uploads/….jpg: " for your
+  question; Claude opens it with its Read tool. `rt claude install` adds one narrow rule,
+  `Read(~/.rt/uploads/**)` (removed by `rt claude uninstall`), so Claude doesn't ask before each photo. Only
+  JPEG/PNG/GIF/WebP up to 8 MB are accepted (checked on the Mac), from paired devices only.
 - **Agent | Terminal** tabs switch between the two. On a phone the terminal is attached only while its tab is
   shown, so reading the Agent tab never shrinks the Mac window. On a wide screen (iPad, a computer's browser,
   900 px and more) both are shown side by side.
@@ -143,7 +150,7 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   force-push, `curl | sh`…) need a second tap.
 - Alerts skip the agent you're looking at, and stay quiet while you're typing on the Mac (last minute). "Done"
   only pings for turns longer than 30 s.
-- Everything a device does (answers, messages, stops, mode changes) is logged in `~/.rt/audit.log`.
+- Everything a device does (answers, messages, stops, mode changes, photos sent) is logged in `~/.rt/audit.log`.
 - `rt ls` has a CLAUDE column (`NEEDS YOU 12s`, `working 2m`, `done 5m`); `rt status` says whether the hooks are installed.
 - The list updates by itself within a second (the server pushes changes). Alerts only work while the page is
   open; lock-screen notifications come with HTTPS in M4.
@@ -187,7 +194,9 @@ Every Claude started afterwards inside an rt session reports what it's doing:
 Everything lives in `~/.rt` (override with `RT_DIR`, which must stay short: Unix socket paths are limited to
 ~100 bytes): `bin/rt`, `enabled` (toggle), `daemon.sock` (private socket, `0600` in a `0700` folder),
 `daemon.lock`, `daemon.log`, and for remote access `remote.lock`, `remote.state`, `remote.log`,
-`remote.devices` (paired devices, `0600`), `remote.pair` (current code), `remote.until` (auto-off).
+`remote.devices` (paired devices, `0600`), `remote.pair` (current code), `remote.until` (auto-off),
+`audit.log` (what devices did), `uploads/` (photos sent from a phone for Claude, `0600` files in a `0700`
+folder, deleted after 7 days).
 
 ## Footprint (MacBook 12" 2017, macOS 11, release build)
 
@@ -205,18 +214,19 @@ Binary: ~1.4 MB (the web page and xterm.js are built in). `rt hook` takes a few 
 ## Development
 
 - `RT_WEB_DIR=$PWD/web rt remote serve --port 7690` serves the page from disk (edit and reload, no rebuild).
-- `cargo test` runs 58 tests (≈40 s; sessions use `/bin/dash`, see below): 31 unit tests (SHA-1/base64/WebSocket framing, JSON, host names, pairing
-  codes, QR, hook summaries, choice-menu detection, settings install/uninstall, and the transcript reader on
+- `cargo test` runs 61 tests (≈40 s; sessions use `/bin/dash`, see below): 31 unit tests (SHA-1/base64 both ways/WebSocket framing, JSON, host names, pairing
+  codes, QR, hook summaries, choice-menu detection, settings install/uninstall incl. the photo rule, and the transcript reader on
   real recorded transcripts in `tests/fixtures/`), 11 end-to-end tests of the local
   core (real PTYs, resize, idle/busy window close, snapshots, lagging client, `rt ls | head` ends quietly, Claude
   Code's session markers not inherited), 5 of the Claude support (hook
-  events → states, screen double-check, `rt hook` silent and harmless, `rt claude install/uninstall`), and 11 of
+  events → states, screen double-check, `rt hook` silent and harmless, `rt claude install/uninstall`), and 12 of
   remote access (on/off and port closed, the page and its headers, DNS rebinding refused, origin check, pairing
   incl. lockout, a phone-like client attaching, typing, resizing, background, `forget`, a session started from
   the phone, auto-off, changing the time limit from the phone and the Mac, Claude states pushed to the page,
   answering and talking to Claude from the page, the Agent tab following a transcript: pushes, step details,
   `/clear`, past conversations, load earlier, paths outside Claude's folder refused, the skills for the
-  slash-command picker).
+  slash-command picker, photos: big ones from paired devices, private files, non-images refused, a week-old
+  photo deleted, no big messages before pairing).
 - `RT_TRANSCRIPT=~/.claude/projects/<folder>/<id>.jsonl cargo test --release -- --ignored --nocapture real_transcript`
   reads a real transcript and prints how it went (speed, item kinds).
 - The tests run sessions with `/bin/dash`, not `/bin/sh` (bash 3.2 on macOS): bash crashed about once in 30 full

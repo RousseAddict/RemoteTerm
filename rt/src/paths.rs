@@ -71,6 +71,10 @@ impl Paths {
     pub fn remote_until(&self) -> PathBuf {
         self.dir.join("remote.until")
     }
+    /// Photos sent from a phone for Claude to look at (deleted after 7 days).
+    pub fn uploads(&self) -> PathBuf {
+        self.dir.join("uploads")
+    }
     /// What paired devices did: answers, messages, stops (one line each).
     pub fn audit_log(&self) -> PathBuf {
         self.dir.join("audit.log")

@@ -358,10 +358,16 @@ fn cmd_status(paths: &Paths) -> i32 {
         Err(_) => println!("daemon            : not running (starts with the first rt window)"),
     }
     println!("remote access     : {}", remote_summary(paths));
-    let hooks = match claude::status(&claude::settings_path()) {
-        Ok(evs) if evs.len() == claude::EVENTS.len() => "installed (session states on the phone)".to_string(),
-        Ok(evs) if evs.is_empty() => "not installed (`rt claude install`)".to_string(),
-        Ok(evs) => format!("partly installed ({}/{} events, run `rt claude install`)", evs.len(), claude::EVENTS.len()),
+    let rule = claude::uploads_rule(&paths.uploads(), &std::env::var("HOME").unwrap_or_default());
+    let hooks = match claude::status(&claude::settings_path(), &rule) {
+        Ok((evs, true)) if evs.len() == claude::EVENTS.len() => "installed (session states on the phone)".to_string(),
+        Ok((evs, _)) if evs.is_empty() => "not installed (`rt claude install`)".to_string(),
+        Ok((evs, has_rule)) => format!(
+            "partly installed ({}/{} events{}; run `rt claude install`)",
+            evs.len(),
+            claude::EVENTS.len(),
+            if has_rule { "" } else { ", photo rule missing" }
+        ),
         Err(e) => format!("unknown ({e})"),
     };
     println!("claude hooks      : {hooks}");
@@ -625,21 +631,27 @@ fn print_pairing(url: &str, code: &str) {
 
 fn cmd_claude(paths: &Paths, args: &[String]) -> i32 {
     let settings = claude::settings_path();
+    let rule = claude::uploads_rule(&paths.uploads(), &std::env::var("HOME").unwrap_or_default());
     match args.first().map(String::as_str).unwrap_or("status") {
         "install" => {
             let command = claude::hook_command(paths, &exe());
-            match claude::install(&settings, &command) {
-                Ok(added) if added.is_empty() => {
-                    println!("rt's hooks are already in {}.", settings.display());
-                    0
-                }
-                Ok(added) => {
-                    let n = added.len();
-                    println!("Added rt's hook to {n} event{} in {}:", if n == 1 { "" } else { "s" }, settings.display());
-                    println!("  {}", added.join(", "));
-                    println!("  command: {command}  (timeout 5 s; does nothing outside rt sessions)");
-                    println!("Your file from before rt is kept as {}.", settings.with_file_name("settings.json.rt-backup").display());
-                    println!("Claude sessions started from now on report their state; running ones may need a restart.");
+            match claude::install(&settings, &command, &rule) {
+                Ok((added, rule_added)) => {
+                    if added.is_empty() {
+                        println!("rt's hooks are already in {}.", settings.display());
+                    } else {
+                        let n = added.len();
+                        println!("Added rt's hook to {n} event{} in {}:", if n == 1 { "" } else { "s" }, settings.display());
+                        println!("  {}", added.join(", "));
+                        println!("  command: {command}  (timeout 5 s; does nothing outside rt sessions)");
+                    }
+                    if rule_added {
+                        println!("Allowed Claude to read the photos you send from the phone: {rule}");
+                    }
+                    if !added.is_empty() || rule_added {
+                        println!("Your file from before rt is kept as {}.", settings.with_file_name("settings.json.rt-backup").display());
+                        println!("Claude sessions started from now on use it; running ones may need a restart.");
+                    }
                     0
                 }
                 Err(e) => {
@@ -648,13 +660,13 @@ fn cmd_claude(paths: &Paths, args: &[String]) -> i32 {
                 }
             }
         }
-        "uninstall" => match claude::uninstall(&settings) {
-            Ok(0) => {
+        "uninstall" => match claude::uninstall(&settings, &rule) {
+            Ok((0, false)) => {
                 println!("rt's hooks are not in {}.", settings.display());
                 0
             }
-            Ok(n) => {
-                println!("Removed {n} rt hook entries from {} (nothing else changed).", settings.display());
+            Ok((n, rule_removed)) => {
+                println!("Removed {n} rt hook entries{} from {} (nothing else changed).", if rule_removed { " and the photo rule" } else { "" }, settings.display());
                 0
             }
             Err(e) => {
@@ -662,9 +674,10 @@ fn cmd_claude(paths: &Paths, args: &[String]) -> i32 {
                 1
             }
         },
-        "status" => match claude::status(&settings) {
-            Ok(evs) => {
+        "status" => match claude::status(&settings, &rule) {
+            Ok((evs, has_rule)) => {
                 println!("{}: rt hooks on {}/{} events", settings.display(), evs.len(), claude::EVENTS.len());
+                println!("photos from the phone: {}", if has_rule { format!("Claude may read them ({rule})") } else { "not allowed yet (rt claude install adds it)".into() });
                 0
             }
             Err(e) => {

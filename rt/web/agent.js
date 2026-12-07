@@ -4,7 +4,8 @@
 //   you {text, queued} · claude {text} · tool {id, name, what, st, add, del, approved, note, end, ms}
 //   cmd {name, out} · note {text} · turn {ms} · recap {text} · error {text}
 // Messages: `agent` (everything), `agent_items` (new or changed items), `agent_error`, `step`,
-// `commands` (the session's skills, for the slash-command picker).
+// `commands` (the session's skills, for the slash-command picker), `uploaded` (a photo saved on
+// the Mac: its path goes into the reply box).
 // Loaded after app.js, whose helpers it uses ($, el, send, state, findSession…).
 'use strict';
 
@@ -509,6 +510,71 @@ $('agent-slash').addEventListener('click', openCommands);
 $('cmds-search').addEventListener('input', drawCommands);
 $('cmds-close').addEventListener('click', closeCommands);
 $('cmds-backdrop').addEventListener('click', closeCommands);
+
+// ---------------------------------------------------------------------------------------------
+// Photos for Claude: shrunk here to a JPEG of at most 2000 px (quicker to send, and Claude scales
+// big images down anyway), saved on the Mac by the server, then referred to by path in the
+// message, so Claude opens it with its Read tool.
+
+const PHOTO_MAX_SIDE = 2000;
+
+async function photoBase64(file) {
+  try {
+    const url = URL.createObjectURL(file);
+    const img = await new Promise((ok, bad) => { const i = new Image(); i.onload = () => ok(i); i.onerror = bad; i.src = url; });
+    URL.revokeObjectURL(url);
+    const scale = Math.min(1, PHOTO_MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff'; // transparent screenshots stay readable as JPEG
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((ok) => canvas.toBlob(ok, 'image/jpeg', 0.85));
+    if (blob) return blobBase64(blob);
+  } catch { /* not decodable here: send the file as it is (the Mac checks it) */ }
+  return blobBase64(file);
+}
+
+function blobBase64(blob) {
+  return new Promise((ok, bad) => {
+    const r = new FileReader();
+    r.onload = () => ok(String(r.result).split(',')[1] || '');
+    r.onerror = bad;
+    r.readAsDataURL(blob);
+  });
+}
+
+function onUploaded(m) {
+  if (String(m.id) !== String(state.open)) return;
+  const t = $('agent-text');
+  const text = t.value.trim();
+  t.value = text ? `${text} (photo: ${m.path})` : `Look at ${m.path}: `;
+  agentAutosize();
+  t.focus();
+  t.setSelectionRange(t.value.length, t.value.length);
+  $('agent-receipt').textContent = 'Photo saved on the Mac: write your message, then Send';
+}
+
+$('agent-photo').addEventListener('click', () => $('photo-input').click());
+$('photo-input').addEventListener('change', async () => {
+  const input = $('photo-input');
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file || state.open === null) return;
+  const id = state.open;
+  $('agent-receipt').textContent = 'Preparing the photo…';
+  try {
+    const b64 = await photoBase64(file);
+    if (!b64 || b64.length > 11 * 1024 * 1024) throw new Error('too big');
+    $('agent-receipt').textContent = 'Sending the photo…';
+    send(`upload ${id} ${b64}`);
+  } catch {
+    renderReceipt();
+    toast("This photo can't be sent (images only, 8 MB at most).");
+  }
+});
 
 // ---------------------------------------------------------------------------------------------
 // Controls

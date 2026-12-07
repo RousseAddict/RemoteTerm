@@ -156,15 +156,21 @@ fn claude_install_and_uninstall_edit_only_rts_hooks() {
     let installed = fs::read_to_string(&settings).unwrap();
     assert!(installed.contains("\"PermissionRequest\"") && installed.contains(" hook\""), "{installed}");
     assert!(installed.contains("\"model\": \"opus\"") && installed.contains("Bash(ls:*)"), "other settings kept");
+    // Claude may read the photos sent from the phone (rt's uploads folder) without asking.
+    let rule = format!("Read(/{}/**)", env.paths.uploads().display());
+    assert!(text.contains(&format!("Allowed Claude to read the photos you send from the phone: {rule}")), "{text}");
+    assert!(installed.contains(&rule), "{installed}");
     assert_eq!(fs::read_to_string(settings.with_file_name("settings.json.rt-backup")).unwrap(), original);
     assert!(String::from_utf8_lossy(&env.rt(&["claude", "install"]).stdout).contains("already"));
-    assert!(String::from_utf8_lossy(&env.rt(&["claude", "status"]).stdout).contains("10/10"));
+    let status = String::from_utf8_lossy(&env.rt(&["claude", "status"]).stdout).into_owned();
+    assert!(status.contains("10/10") && status.contains("Claude may read them"), "{status}");
     assert!(String::from_utf8_lossy(&env.rt(&["status"]).stdout).contains("claude hooks      : installed"));
 
     let out = env.rt(&["claude", "uninstall"]);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Removed 10"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Removed 10 rt hook entries and the photo rule"));
     let after = fs::read_to_string(&settings).unwrap();
     assert!(!after.contains("hooks") && after.contains("\"model\": \"opus\"") && after.contains("Bash(ls:*)"), "{after}");
+    assert!(!after.contains("uploads"), "{after}");
 }
 
 #[test]

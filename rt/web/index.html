@@ -68,6 +68,8 @@
         <div id="agent-quick" class="quick"></div>
         <div id="agent-row">
           <button id="agent-slash" class="ghost" aria-label="Slash commands and skills">/</button>
+          <button id="agent-photo" class="ghost" aria-label="Send a photo to Claude"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button>
+          <input id="photo-input" type="file" accept="image/*" hidden>
           <textarea id="agent-text" rows="1" placeholder="Reply to Claude… (dictation works)" aria-label="Message to Claude"></textarea>
           <button id="agent-send" class="primary">Send</button>
         </div>

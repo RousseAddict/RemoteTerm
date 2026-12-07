@@ -8,11 +8,11 @@
 
 use crate::json::{self, Value};
 use crate::transcript::{self, Timeline};
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How much of the end of a transcript is read when the tab opens, and how much more each
 /// "load earlier" adds.
@@ -23,6 +23,53 @@ pub const MAX_BACK: u64 = 16 << 20;
 const HISTORY_MAX: usize = 50;
 /// Background sub-agents checked per poll.
 const AGENT_CHECKS: usize = 8;
+
+/// Photos sent from a phone for Claude: at most 8 MB, JPEG/PNG/GIF/WebP (checked by their first
+/// bytes), named by the server, readable only by the user, deleted after 7 days.
+pub const UPLOAD_MAX: usize = 8 << 20;
+const UPLOAD_KEEP_SECS: u64 = 7 * 86400;
+
+/// The file extension for an image's bytes, if it is one of the accepted kinds.
+pub fn image_kind(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if b.len() > 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Save a photo as `<dir>/<stem>.<ext>`. The error is a sentence for the page.
+pub fn save_upload(dir: &Path, bytes: &[u8], stem: &str) -> Result<PathBuf, String> {
+    if bytes.len() > UPLOAD_MAX {
+        return Err("That photo is too big (8 MB at most).".into());
+    }
+    let ext = image_kind(bytes).ok_or("Only photos (JPEG, PNG, GIF or WebP) can be sent.")?;
+    let fail = |e: io::Error| format!("Couldn't save the photo on the Mac: {e}");
+    fs::create_dir_all(dir).map_err(fail)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(fail)?;
+    clean_uploads(dir);
+    let path = dir.join(format!("{stem}.{ext}"));
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(fail)?;
+    f.write_all(bytes).map_err(fail)?;
+    Ok(path)
+}
+
+/// Delete photos older than 7 days.
+pub fn clean_uploads(dir: &Path) {
+    let now = SystemTime::now();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let age = e.metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()).and_then(|t| now.duration_since(t).ok());
+        if age.is_some_and(|a| a.as_secs() > UPLOAD_KEEP_SECS) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
 
 /// Claude Code's folder: `$CLAUDE_CONFIG_DIR`, or `~/.claude`.
 pub fn claude_dir(home: &str) -> PathBuf {

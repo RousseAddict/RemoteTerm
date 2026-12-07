@@ -300,6 +300,7 @@ function onMessage(m) {
       break;
     case 'error':
       toast(m.msg || 'Error');
+      renderReceipt(); // clears "Sending the photo…" if that failed
       if (state.attaching) { state.attaching = false; leaveSession(); } // the terminal couldn't be attached
       break;
     case 'agent': onAgent(m); break;
@@ -307,6 +308,7 @@ function onMessage(m) {
     case 'agent_error': onAgentError(m); break;
     case 'step': onStep(m); break;
     case 'commands': onCommands(m); break;
+    case 'uploaded': onUploaded(m); break;
   }
 }
 

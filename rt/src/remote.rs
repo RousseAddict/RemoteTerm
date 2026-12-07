@@ -48,6 +48,8 @@ const PAIR_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTVWXYZ";
 const PAIR_LEN: usize = 8;
 const MAX_CONNECTIONS: usize = 16;
 const MAX_MESSAGE: usize = 1 << 20;
+/// Paired devices may send bigger messages: a photo for Claude (base64 of up to 8 MB).
+const MAX_DEVICE_MESSAGE: usize = 12 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time a connected page has to authenticate or pair (someone may be typing a code).
 const AUTH_TIMEOUT: Duration = Duration::from_secs(180);
@@ -496,6 +498,7 @@ pub fn serve(paths: &Paths, exe: &Path, port: u16) -> io::Result<()> {
         return Err(other("remote access is already on"));
     }
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|e| other(format!("cannot listen on port {port}: {e}")))?;
+    agent::clean_uploads(&paths.uploads());
     let port = listener.local_addr()?.port();
     let ctx = Arc::new(Ctx {
         paths: paths.clone(),
@@ -609,8 +612,9 @@ fn handle(ctx: &Arc<Ctx>, stream: TcpStream, peer: SocketAddr) -> io::Result<()>
     }
     match asset(&req.path) {
         Some((content_type, body)) => {
+            // `blob:` images: a photo picked on the phone is shrunk on a canvas before sending.
             let csp = format!(
-                "default-src 'self'; connect-src 'self' ws://{host}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+                "default-src 'self'; connect-src 'self' ws://{host}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
                  frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
             );
             ws::respond(&mut w, 200, "OK", content_type, &[("Content-Security-Policy", &csp), ("X-Frame-Options", "DENY")], &body)
@@ -717,7 +721,8 @@ impl Conn {
     fn run(&mut self, r: &mut BufReader<TcpStream>) -> io::Result<()> {
         let mut frames = ws::Reader::default();
         loop {
-            match frames.read(r, MAX_MESSAGE)? {
+            let max = if self.device.is_some() { MAX_DEVICE_MESSAGE } else { MAX_MESSAGE };
+            match frames.read(r, max)? {
                 Message::Close => {
                     let _ = ws::write_frame(&mut *lock(&self.out), ws::OP_CLOSE, &[]);
                     return Ok(());
@@ -819,6 +824,12 @@ impl Conn {
                 let id = words.next().unwrap_or("").to_string();
                 let name = words.next().unwrap_or("").to_string();
                 self.past_open(&id, &name)
+            }
+            // A photo for Claude: saved on the Mac, its path goes into the message.
+            "upload" => {
+                let id = words.next().unwrap_or("").to_string();
+                let data = words.next().unwrap_or("").to_string();
+                self.upload(&id, &data)
             }
             // Slash-command picker: the skills this session's Claude offers.
             "commands" => {
@@ -1048,6 +1059,26 @@ impl Conn {
         }
         self.audit(id, "say", &text);
         self.send(&format!(r#"{{"t":"said","id":{},"at":{}}}"#, json_str(id), now()))
+    }
+
+    fn upload(&mut self, session: &str, b64: &str) -> io::Result<()> {
+        let Some(bytes) = ws::base64_decode(b64) else { return self.send_error("That photo didn't arrive whole: try again.") };
+        let tag: String = random_bytes(3)?.iter().map(|b| format!("{b:02x}")).collect();
+        let stem = format!("{}-{tag}", local_time(now(), "%Y%m%d-%H%M%S"));
+        match agent::save_upload(&self.ctx.paths.uploads(), &bytes, &stem) {
+            Ok(path) => {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let full = path.to_string_lossy().into_owned();
+                let shown = match full.strip_prefix(&home) {
+                    Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+                    _ => full,
+                };
+                log!("device '{}' sent a photo ({} KB)", self.device.as_deref().unwrap_or("?"), bytes.len() / 1024);
+                self.audit(session, "photo", &shown);
+                self.send(&format!(r#"{{"t":"uploaded","id":{},"path":{},"bytes":{}}}"#, json_str(session), json_str(&shown), bytes.len()))
+            }
+            Err(msg) => self.send_error(&msg),
+        }
     }
 
     /// Push the auto-off time back by `add` seconds, or remove it (`None`).

@@ -340,7 +340,7 @@ pre.diff .more { color: var(--muted); display: block; }
 #step-body p.foot { margin-top: 12px; font-size: 12px; color: var(--muted); }
 pre.diff .ctx { display: block; color: var(--muted); }
 /* Slash-command picker */
-#agent-slash { flex: none; width: 40px; height: 40px; padding: 0; font: 600 18px Menlo, ui-monospace, monospace; }
+#agent-slash, #agent-photo { flex: none; width: 40px; height: 40px; padding: 0; font: 600 18px Menlo, ui-monospace, monospace; display: flex; align-items: center; justify-content: center; }
 #cmds { position: fixed; inset: 0; z-index: 32; }
 #cmds-backdrop { position: absolute; inset: 0; background: #000a; }
 #cmds-sheet {

@@ -303,6 +303,63 @@ pub fn add_hooks(settings: &mut Value, command: &str) -> Result<Vec<&'static str
     Ok(missing)
 }
 
+/// The permission rule that lets Claude read the photos sent from a phone without asking each
+/// time: `Read(~/.rt/uploads/**)` (Claude Code's syntax: `~/` is the home folder, `//` the root).
+pub fn uploads_rule(uploads: &Path, home: &str) -> String {
+    let dir = uploads.to_string_lossy();
+    match dir.strip_prefix(home.trim_end_matches('/')) {
+        Some(rel) if !home.is_empty() && rel.starts_with('/') => format!("Read(~{rel}/**)"),
+        _ => format!("Read(/{dir}/**)"),
+    }
+}
+
+fn allow_list(settings: &Value) -> Option<&Vec<Value>> {
+    match settings.get("permissions").and_then(|p| p.get("allow")) {
+        Some(Value::Arr(list)) => Some(list),
+        _ => None,
+    }
+}
+
+pub fn has_allow(settings: &Value, rule: &str) -> bool {
+    allow_list(settings).is_some_and(|l| l.iter().any(|v| v.as_str() == Some(rule)))
+}
+
+/// Add `rule` to `permissions.allow`. Returns false if it was already there.
+pub fn add_allow(settings: &mut Value, rule: &str) -> Result<bool, String> {
+    if has_allow(settings, rule) {
+        return Ok(false);
+    }
+    let perms = obj_entry(settings, "permissions", Value::Obj(Vec::new())).ok_or("the settings file is not a JSON object")?;
+    if !matches!(perms, Value::Obj(_)) {
+        return Err("\"permissions\" in the settings file is not an object".into());
+    }
+    match obj_entry(perms, "allow", Value::Arr(Vec::new())) {
+        Some(Value::Arr(list)) => list.push(Value::Str(rule.into())),
+        _ => return Err("\"permissions.allow\" in the settings file is not a list".into()),
+    }
+    Ok(true)
+}
+
+/// Remove `rule` from `permissions.allow` (and the list or `permissions` if that empties them).
+pub fn remove_allow(settings: &mut Value, rule: &str) -> bool {
+    let Some(perms) = settings.get_mut("permissions") else { return false };
+    let Some(Value::Arr(list)) = perms.get_mut("allow") else { return false };
+    let before = list.len();
+    list.retain(|v| v.as_str() != Some(rule));
+    let removed = list.len() < before;
+    if removed && list.is_empty()
+        && let Value::Obj(items) = perms
+    {
+        items.retain(|(k, _)| k != "allow");
+    }
+    if matches!(settings.get("permissions"), Some(Value::Obj(items)) if items.is_empty())
+        && let Value::Obj(items) = settings
+    {
+        items.retain(|(k, _)| k != "permissions");
+    }
+    removed
+}
+
 /// Remove rt's hooks (and only them). Returns how many were removed.
 pub fn remove_hooks(settings: &mut Value) -> usize {
     let mut removed = 0;
@@ -367,28 +424,34 @@ fn write_settings(path: &Path, v: &Value, original: Option<&str>) -> io::Result<
     fs::rename(&tmp, path)
 }
 
-/// Install rt's hooks. Returns the events added (empty if already installed).
-pub fn install(path: &Path, command: &str) -> io::Result<Vec<&'static str>> {
+/// Install rt's hooks and the photo rule (`rule`, see [`uploads_rule`]). Returns the events added
+/// (empty if already installed) and whether the rule was added.
+pub fn install(path: &Path, command: &str, rule: &str) -> io::Result<(Vec<&'static str>, bool)> {
     let (mut v, original) = read_settings(path)?;
-    let added = add_hooks(&mut v, command).map_err(|e| io::Error::other(format!("{}: {e} (nothing changed)", path.display())))?;
-    if !added.is_empty() {
+    let nothing = |e: String| io::Error::other(format!("{}: {e} (nothing changed)", path.display()));
+    let added = add_hooks(&mut v, command).map_err(nothing)?;
+    let rule_added = add_allow(&mut v, rule).map_err(nothing)?;
+    if !added.is_empty() || rule_added {
         write_settings(path, &v, original.as_deref())?;
     }
-    Ok(added)
+    Ok((added, rule_added))
 }
 
-/// Remove rt's hooks. Returns how many were removed.
-pub fn uninstall(path: &Path) -> io::Result<usize> {
+/// Remove rt's hooks and its photo rule. Returns how many hooks were removed and whether the
+/// rule was.
+pub fn uninstall(path: &Path, rule: &str) -> io::Result<(usize, bool)> {
     let (mut v, original) = read_settings(path)?;
     let n = remove_hooks(&mut v);
-    if n > 0 {
+    let rule_removed = remove_allow(&mut v, rule);
+    if n > 0 || rule_removed {
         write_settings(path, &v, original.as_deref())?;
     }
-    Ok(n)
+    Ok((n, rule_removed))
 }
 
-pub fn status(path: &Path) -> io::Result<Vec<&'static str>> {
-    read_settings(path).map(|(v, _)| installed_events(&v))
+/// Events with rt's hook, and whether the photo rule is there.
+pub fn status(path: &Path, rule: &str) -> io::Result<(Vec<&'static str>, bool)> {
+    read_settings(path).map(|(v, _)| (installed_events(&v), has_allow(&v, rule)))
 }
 
 #[cfg(test)]
@@ -480,6 +543,20 @@ mod tests {
     }
 
     #[test]
+    fn the_photo_rule_follows_claude_codes_path_syntax() {
+        assert_eq!(uploads_rule(Path::new("/Users/me/.rt/uploads"), "/Users/me"), "Read(~/.rt/uploads/**)");
+        assert_eq!(uploads_rule(Path::new("/tmp/rt/uploads"), "/Users/me"), "Read(//tmp/rt/uploads/**)");
+        assert_eq!(uploads_rule(Path::new("/Users/meme/x"), "/Users/me"), "Read(//Users/meme/x/**)");
+        // Other allow rules stay; rt's goes away cleanly.
+        let mut v = json::parse(r#"{"permissions":{"allow":["Bash(ls:*)"],"deny":[]}}"#).unwrap();
+        assert!(add_allow(&mut v, "Read(~/.rt/uploads/**)").unwrap());
+        assert!(!add_allow(&mut v, "Read(~/.rt/uploads/**)").unwrap());
+        assert!(remove_allow(&mut v, "Read(~/.rt/uploads/**)"));
+        assert_eq!(v, json::parse(r#"{"permissions":{"allow":["Bash(ls:*)"],"deny":[]}}"#).unwrap());
+        assert!(add_allow(&mut json::parse(r#"{"permissions":{"allow":"x"}}"#).unwrap(), "r").is_err());
+    }
+
+    #[test]
     fn install_writes_a_backup_and_keeps_the_rest() {
         let dir = std::env::temp_dir().join(format!("rt-claude-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -487,21 +564,24 @@ mod tests {
         let path = dir.join("settings.json");
         fs::write(&path, "{\n  \"model\": \"opus\",\n  \"x\": [1, 2.50]\n}\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(install(&path, "/r/rt hook").unwrap().len(), EVENTS.len());
-        assert!(install(&path, "/r/rt hook").unwrap().is_empty());
+        const RULE: &str = "Read(~/.rt/uploads/**)";
+        let (added, rule) = install(&path, "/r/rt hook", RULE).unwrap();
+        assert_eq!((added.len(), rule), (EVENTS.len(), true));
+        assert_eq!(install(&path, "/r/rt hook", RULE).unwrap(), (vec![], false), "already installed");
         let after = json::parse(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(after.str_of("model"), "opus");
         assert_eq!(after.get("x"), Some(&Value::Arr(vec![Value::Num("1".into()), Value::Num("2.50".into())])));
+        assert!(has_allow(&after, RULE));
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "permissions kept");
         assert!(fs::read_to_string(dir.join("settings.json.rt-backup")).unwrap().contains("opus"));
-        assert_eq!(uninstall(&path).unwrap(), EVENTS.len());
-        install(&path, "/r/rt hook").unwrap();
+        assert_eq!(uninstall(&path, RULE).unwrap(), (EVENTS.len(), true));
+        install(&path, "/r/rt hook", RULE).unwrap();
         let backup = fs::read_to_string(dir.join("settings.json.rt-backup")).unwrap();
         assert!(!backup.contains("rt hook"), "the backup stays the pre-rt file: {backup}");
-        assert_eq!(uninstall(&path).unwrap(), EVENTS.len());
-        assert_eq!(status(&path).unwrap().len(), 0);
+        assert_eq!(uninstall(&path, RULE).unwrap(), (EVENTS.len(), true));
+        assert_eq!(status(&path, RULE).unwrap(), (vec![], false));
         let restored = json::parse(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(restored, json::parse("{\"model\": \"opus\", \"x\": [1, 2.50]}").unwrap());
+        assert_eq!(restored, json::parse("{\"model\": \"opus\", \"x\": [1, 2.50]}").unwrap(), "no empty permissions left behind");
         let _ = fs::remove_dir_all(&dir);
     }
 }

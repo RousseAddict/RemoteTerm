@@ -129,9 +129,13 @@ impl Ws {
         let mut f = vec![0x80 | op];
         match payload.len() {
             n if n < 126 => f.push(0x80 | n as u8),
-            n => {
+            n if n <= 0xFFFF => {
                 f.push(0x80 | 126);
                 f.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            n => {
+                f.push(0x80 | 127);
+                f.extend_from_slice(&(n as u64).to_be_bytes());
             }
         }
         f.extend_from_slice(&mask);
@@ -595,6 +599,43 @@ fn the_slash_command_picker_gets_the_sessions_skills() {
     ws.text("commands 9");
     assert!(ws.expect("commands").contains(r#""skills":[]"#));
     mac.send("\x03");
+}
+
+#[test]
+fn a_phone_sends_a_photo_for_claude() {
+    let env = TestEnv::new("remote-photo");
+    let remote = Remote::on(&env, &[]);
+    let (mut ws, _) = remote.pair("Phone");
+    let uploads = env.paths.uploads();
+    // A photo bigger than ordinary messages may be (1 MB): fine from a paired device.
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    jpeg.resize(2 << 20, 7);
+    ws.text(&format!("upload 1 {}", rt::ws::base64(&jpeg)));
+    let up = ws.expect("uploaded");
+    let path = std::path::PathBuf::from(field(&up, "path"));
+    assert!(path.starts_with(&uploads) && path.extension().is_some_and(|e| e == "jpg"), "{up}");
+    assert_eq!(fs::read(&path).unwrap(), jpeg);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "private photo");
+    assert_eq!(fs::metadata(&uploads).unwrap().permissions().mode() & 0o777, 0o700, "private folder");
+    assert!(fs::read_to_string(env.paths.audit_log()).unwrap().contains("\tphoto\t"));
+
+    // Only images, whole.
+    assert!(ws.expect_error(&format!("upload 1 {}", rt::ws::base64(b"#!/bin/sh\nrm -rf ~\n"))).contains("Only photos"));
+    assert!(ws.expect_error("upload 1 not*base64").contains("didn't arrive whole"));
+
+    // Photos older than 7 days are deleted (here: when the next one arrives).
+    let old = uploads.join("20201201-000000-abcdef.png");
+    fs::write(&old, b"x").unwrap();
+    fs::File::options().write(true).open(&old).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400)).unwrap();
+    ws.text(&format!("upload 1 {}", rt::ws::base64(b"\x89PNG\r\n\x1a\n tiny")));
+    assert!(field(&ws.expect("uploaded"), "path").ends_with(".png"));
+    assert!(!old.exists(), "a week-old photo is gone");
+
+    // Before pairing, a connection still can't send big messages.
+    let mut stranger = remote.ws();
+    stranger.text(&"x".repeat(2 << 20));
+    stranger.wait_closed();
 }
 
 #[test]

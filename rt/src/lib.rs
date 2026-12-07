@@ -14,6 +14,7 @@ pub mod proto;
 pub mod pty;
 pub mod remote;
 pub mod term;
+pub mod transcript;
 pub mod ws;
 
 use std::sync::{Mutex, MutexGuard};

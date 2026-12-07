@@ -38,7 +38,8 @@
     <section id="view-pair" class="view" hidden>
       <div class="card">
         <h1>Pair this device</h1>
-        <p>On the Mac, run <code>rt remote pair</code> and scan the QR code with the Camera app, or type the code it shows:</p>
+        <p id="pair-help">On the Mac, run <code>rt remote pair</code> and scan the QR code with the Camera app, or type the code it shows:</p>
+        <button id="pair-scan" type="button" class="primary" hidden>Scan the QR code</button>
         <form id="pair-form" autocomplete="off">
           <input id="pair-code" inputmode="text" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="ABCD-2345" maxlength="12" aria-label="Pairing code">
           <button type="submit" class="primary">Pair</button>
@@ -178,8 +179,10 @@
     </div>
   </div>
 
+  <!-- What fits the view (syncMenu): remote access and this device on the home screen, text size
+       with a terminal, notifications in a Claude session. -->
   <div id="menu" hidden role="menu">
-    <div class="menu-block">
+    <div id="menu-remote" class="menu-block" data-in="main">
       <div class="menu-row"><span>Remote access</span><span id="menu-time" class="menu-value"></span></div>
       <div class="menu-buttons">
         <button class="timer-add">+1 h</button>
@@ -187,9 +190,13 @@
         <button id="menu-limit">Turn off in 1 h</button>
       </div>
     </div>
-    <div class="menu-row"><span>Text size</span><span><button id="font-down" aria-label="Smaller text">A−</button><button id="font-up" aria-label="Larger text">A+</button></span></div>
-    <button id="menu-forget" class="menu-item">Forget this device…</button>
-    <p class="menu-note" id="menu-device"></p>
+    <div class="menu-row" data-in="claude">
+      <span id="menu-notify-label" class="menu-label">Notifications<small>for this session</small></span>
+      <button id="menu-notify" class="switch" role="switch" aria-checked="true" aria-labelledby="menu-notify-label"><span></span></button>
+    </div>
+    <div class="menu-row" data-in="term"><span>Text size</span><span><button id="font-down" aria-label="Smaller text">A−</button><button id="font-up" aria-label="Larger text">A+</button></span></div>
+    <button id="menu-forget" class="menu-item" data-in="main">Forget this device…</button>
+    <p class="menu-note" id="menu-device" data-in="main"></p>
   </div>
   <div id="toast" role="status" hidden></div>
 </div>

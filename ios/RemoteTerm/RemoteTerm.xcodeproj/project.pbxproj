@@ -18,6 +18,7 @@
 		2A00000000000000000000D8 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 2A00000000000000000000C0 /* LaunchScreen.storyboard */; };
 		2A00000000000000000000D9 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2A00000000000000000000C1 /* Assets.xcassets */; };
 		2A00000000000000000000DA /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 2A00000000000000000000C2 /* PrivacyInfo.xcprivacy */; };
+		2A00000000000000000000DB /* AlertWatcher.m in Sources */ = {isa = PBXBuildFile; fileRef = 2A00000000000000000000C5 /* AlertWatcher.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -42,6 +43,8 @@
 		2A00000000000000000000C1 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		2A00000000000000000000C2 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		2A00000000000000000000C3 /* RemoteTerm.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = RemoteTerm.entitlements; sourceTree = "<group>"; };
+		2A00000000000000000000C4 /* AlertWatcher.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AlertWatcher.h; sourceTree = "<group>"; };
+		2A00000000000000000000C5 /* AlertWatcher.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = AlertWatcher.m; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -86,6 +89,8 @@
 				2A00000000000000000000BA /* ScannerViewController.m */,
 				2A00000000000000000000B7 /* ServerAddress.h */,
 				2A00000000000000000000B8 /* ServerAddress.m */,
+				2A00000000000000000000C4 /* AlertWatcher.h */,
+				2A00000000000000000000C5 /* AlertWatcher.m */,
 				2A00000000000000000000BB /* WKWebView+RTKeyboard.h */,
 				2A00000000000000000000BC /* WKWebView+RTKeyboard.m */,
 				2A00000000000000000000BD /* Theme.h */,
@@ -176,6 +181,7 @@
 				2A00000000000000000000D4 /* ServerAddress.m in Sources */,
 				2A00000000000000000000D5 /* ScannerViewController.m in Sources */,
 				2A00000000000000000000D6 /* WKWebView+RTKeyboard.m in Sources */,
+				2A00000000000000000000DB /* AlertWatcher.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

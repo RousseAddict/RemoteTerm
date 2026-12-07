@@ -82,7 +82,8 @@ From then on, just open the address (bookmark it, or *Share > Add to Home Screen
 - **Compose** button (pencil): a normal text box (autocorrect, dictation, paste). **Send** types the text then
   Enter, which is the comfortable way to write prompts to Claude.
 - Swipe on the terminal to scroll back (in full-screen apps like vim, a swipe sends arrow keys).
-- `⋯` menu: remote access time limit (+1 h, no limit), text size, forget this device.
+- `⋯` menu, depending on the screen: on the sessions list, the remote access time limit (+1 h, no limit) and
+  forget this device; with a terminal, the text size; in a Claude session, its notifications (on/off).
 
 **Screen size**: while the page is in front, the session uses the smallest screen (so the Mac window may
 show a narrower session). When the phone locks or you switch app, the Mac gets its full size back. Closing the
@@ -96,8 +97,9 @@ tricks can't reach it. The server is a separate process (`rt remote serve`): the
 the network. While remote access is on, the Mac doesn't idle-sleep (`caffeinate -i`; closing the lid still
 sleeps it). Encryption and access from anywhere come in M4.
 
-**iPhone app** (also for an iPhone 5s on iOS 12): `ios/` wraps this page in a 64 KB native app (no browser
-bars, keyboard-aware layout, QR pairing, native dialogs). Build and install: `docs/IOS-APP.md`. The page itself
+**iPhone app** (also for an iPhone 5s on iOS 12): `ios/` wraps this page in a small native app (no browser
+bars, keyboard-aware layout, QR pairing from its own camera, native dialogs, notifications for a while after
+you leave it). Build and install: `docs/IOS-APP.md`. The page itself
 runs on iOS 12.2+ (Safari 12.1) too: keep it that way with `web/safari12-check.mjs` (below).
 
 ## Claude Code: see and answer from the phone (M3)
@@ -156,11 +158,14 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   menu is still showing (a late tap never answers a newer question). Commands that delete or overwrite (`rm -rf`,
   force-push, `curl | sh`…) need a second tap.
 - Alerts skip the agent you're looking at, and stay quiet while you're typing on the Mac (last minute). "Done"
-  only pings for turns longer than 30 s.
+  only pings for turns longer than 30 s. The Mac decides (`src/alerts.rs`), the same way for every device.
+  **Notifications** in a session's `⋯` menu turns them off for that session (on this device).
 - Everything a device does (answers, messages, stops, mode changes, photos sent) is logged in `~/.rt/audit.log`.
 - `rt ls` has a CLAUDE column (`NEEDS YOU 12s`, `working 2m`, `done 5m`); `rt status` says whether the hooks are installed.
 - The list updates by itself within a second (the server pushes changes). Alerts only work while the page is
-  open; lock-screen notifications come with HTTPS in M4.
+  open. The iPhone app also notifies while it is in the background, for as long as iOS lets it run (about 3
+  minutes on iOS 12, 30 s on newer iOS): it asks the Mac itself (`GET /alerts/N` with its device token). Real
+  lock-screen push needs APNs or HTTPS (M4/M6).
 - The hook (`rt hook`) prints nothing and always succeeds quickly; outside rt sessions or when rt isn't running
   it does nothing, so Claude behaves exactly as before. It sends rt a summary (tool + file/command, prompt and
   reply snippets) and, **only while Claude waits for you**, the full pending request (the command, or the edit's

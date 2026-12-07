@@ -14,9 +14,12 @@
 //! - Optional auto-off time (`--for 2h`) in `remote.until`: the server exits when it's reached.
 //!   It can be changed while on, from the Mac (`rt remote on --for/--no-limit`) or from a paired
 //!   device (`time add SECS`, `time none`).
+//! - Claude alerts (`alerts`) are pushed to pages as `alert` messages; the iPhone app, asleep
+//!   in the background, polls `GET /alerts/N` with its device token instead.
 use crate::{agent, claude, client, json};
 use crate::paths::Paths;
 use crate::proto::{self, AttachReq, ClientKind, Dec};
+use crate::alerts;
 use crate::ws::{self, Message, json_str};
 use crate::{lock, pty};
 use std::borrow::Cow;
@@ -32,7 +35,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -59,6 +62,8 @@ const PING_EVERY: Duration = Duration::from_secs(25);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a connected page's session list is refreshed (sent only when it changed).
 const PUSH_EVERY: Duration = Duration::from_secs(1);
+/// Longest wait of `GET /alerts/N` (the iPhone app polls it while in the background).
+const ALERTS_WAIT: Duration = Duration::from_secs(25);
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -469,6 +474,9 @@ struct Ctx {
     devices_online: Mutex<HashMap<u64, (String, TcpStream)>>,
     /// Wrong pairing attempts against the current code: (code, count).
     pair_failures: Mutex<(String, u32)>,
+    /// The last Claude alerts (see `alerts`), and a signal when one is added.
+    alerts: Mutex<alerts::Log>,
+    new_alert: Condvar,
 }
 
 impl Ctx {
@@ -509,6 +517,8 @@ pub fn serve(paths: &Paths, exe: &Path, port: u16) -> io::Result<()> {
         next_conn: AtomicU64::new(1),
         devices_online: Mutex::new(HashMap::new()),
         pair_failures: Mutex::new((String::new(), 0)),
+        alerts: Mutex::new(alerts::Log::default()),
+        new_alert: Condvar::new(),
     });
     keep_awake();
     ctx.write_state();
@@ -517,6 +527,10 @@ pub fn serve(paths: &Paths, exe: &Path, port: u16) -> io::Result<()> {
     {
         let ctx = ctx.clone();
         thread::spawn(move || watchdog(ctx));
+    }
+    {
+        let ctx = ctx.clone();
+        thread::spawn(move || watch_claude(ctx));
     }
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };
@@ -574,6 +588,66 @@ fn watchdog(ctx: Arc<Ctx>) {
     }
 }
 
+/// Turns changes of Claude's state into alerts, once for every device.
+fn watch_claude(ctx: Arc<Ctx>) {
+    let mut watcher = alerts::Watcher::default();
+    loop {
+        // No daemon yet = no sessions (so the first states of new ones count as changes); any
+        // other failure is skipped rather than taken for an empty list.
+        let reply = match client::request(&ctx.paths, proto::LIST, "") {
+            Ok(r) => Some(r),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => Some(String::new()),
+            Err(_) => None,
+        };
+        if let Some(reply) = reply {
+            let new = watcher.check(&reply, now());
+            if !new.is_empty() {
+                let mut log = lock(&ctx.alerts);
+                for a in new {
+                    log!("alert: session {} {}", a.session, a.kind);
+                    log.push(a);
+                }
+                ctx.new_alert.notify_all();
+            }
+        }
+        thread::sleep(PUSH_EVERY);
+    }
+}
+
+/// `GET /alerts` (the newest alert id, at once) and `GET /alerts/N` (the alerts after N, waiting
+/// up to `ALERTS_WAIT` for one), for the iPhone app while it runs in the background. A paired
+/// device's token is required: `Authorization: Bearer TOKEN`.
+fn alerts_request(ctx: &Ctx, w: &mut TcpStream, req: &ws::Request, peer: SocketAddr) -> io::Result<()> {
+    let token = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+    let known = !token.is_empty() && load_devices(&ctx.paths).iter().any(|d| ct_eq(d.token.as_bytes(), token.as_bytes()));
+    if !known {
+        log!("refused alerts for {peer}: unknown device token");
+        return ws::respond(w, 401, "Unauthorized", "text/plain", &[], b"not paired\n");
+    }
+    let after = match req.path.strip_prefix("/alerts/") {
+        Some(n) => match n.parse::<u64>() {
+            Ok(n) => Some(n),
+            Err(_) => return ws::respond(w, 404, "Not Found", "text/plain", &[], b"not found\n"),
+        },
+        None => None,
+    };
+    let mut log = lock(&ctx.alerts);
+    if let Some(after) = after {
+        let end = std::time::Instant::now() + ALERTS_WAIT;
+        while log.last_id() <= after {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            log = ctx.new_alert.wait_timeout(log, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+    let items: Vec<String> = after.map(|a| log.after(a)).unwrap_or_default().iter().map(alerts::Alert::to_json).collect();
+    let body = format!(r#"{{"next":{},"alerts":[{}]}}"#, log.last_id(), items.join(","));
+    drop(log);
+    ws::respond(w, 200, "OK", "application/json", &[("Cache-Control", "no-store")], body.as_bytes())
+}
+
 fn handle(ctx: &Arc<Ctx>, stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
     stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -600,6 +674,9 @@ fn handle(ctx: &Arc<Ctx>, stream: TcpStream, peer: SocketAddr) -> io::Result<()>
             return ws::respond(&mut w, 400, "Bad Request", "text/plain", &[], format!("{e}\n").as_bytes());
         }
         return websocket(ctx, reader, w, peer);
+    }
+    if req.path == "/alerts" || req.path.starts_with("/alerts/") {
+        return alerts_request(ctx, &mut w, &req, peer);
     }
     // Pairing link from the QR code: /P/CODE → the page, with the code in the #fragment (never
     // sent to the server again, and removed from the address bar by the page).
@@ -914,9 +991,11 @@ impl Conn {
         // "needs you" within a second without polling.
         let (ctx, out, alive, view) = (self.ctx.clone(), self.out.clone(), self.alive.clone(), self.view.clone());
         thread::spawn(move || watch_agent(ctx, out, alive, view));
+        // Alerts made from now on follow the list they come from.
         let (ctx, out, alive) = (self.ctx.clone(), self.out.clone(), self.alive.clone());
         thread::spawn(move || {
             let mut last = String::new();
+            let mut seen = lock(&ctx.alerts).last_id();
             while alive.load(Ordering::SeqCst) {
                 let json = sessions_json(&ctx.paths);
                 if json != last {
@@ -924,6 +1003,13 @@ impl Conn {
                         break;
                     }
                     last = json;
+                }
+                let new = lock(&ctx.alerts).after(seen);
+                for a in new {
+                    seen = a.id;
+                    if ws::write_text(&mut *lock(&out), &format!(r#"{{"t":"alert",{}"#, &a.to_json()[1..])).is_err() {
+                        return;
+                    }
                 }
                 thread::sleep(PUSH_EVERY);
             }

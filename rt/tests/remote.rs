@@ -69,9 +69,14 @@ fn field(json: &str, name: &str) -> String {
 }
 
 fn http_get(port: u16, host: &str, path: &str) -> (String, String, Vec<u8>) {
+    http_get_with(port, host, path, "")
+}
+
+/// `headers`: extra header lines, each ending with \r\n.
+fn http_get_with(port: u16, host: &str, path: &str, headers: &str) -> (String, String, Vec<u8>) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(TIMEOUT)).unwrap();
-    write!(s, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n").unwrap();
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).unwrap();
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("response head");
@@ -665,6 +670,47 @@ fn the_page_is_told_when_claude_needs_you() {
     mac.send("\x03");
     mac.send("exit\n");
     mac.out.wait_closed();
+}
+
+#[test]
+fn claude_alerts_reach_the_pages_and_the_polling_app() {
+    let env = TestEnv::new("remote-alerts");
+    let remote = Remote::on(&env, &[]);
+    let (mut ws, token) = remote.pair("Phone");
+    ws.text("new 24 80"); // started and typed on the phone: nobody counts as being at the Mac
+    ws.expect("attached");
+    let (port, host) = (remote.port, remote.host());
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    for bad in ["", "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n"] {
+        let (status, _, _) = http_get_with(port, &host, "/alerts/0", bad);
+        assert!(status.contains(" 401 "), "{status}");
+    }
+    let (status, head, body) = http_get_with(port, &host, "/alerts", &auth);
+    assert!(status.contains(" 200 ") && head.contains("Cache-Control: no-store"), "{head}");
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert!(body.ends_with(r#""alerts":[]}"#), "{body}");
+    let next = num_field(&body, "next").expect("next");
+    // The app waits for the next alert while the page is connected too.
+    let poll = {
+        let (host, auth) = (host.clone(), auth.clone());
+        std::thread::spawn(move || http_get_with(port, &host, &format!("/alerts/{next}"), &auth))
+    };
+    let out = env.rt_with(
+        &["hook"],
+        r#"{"hook_event_name":"PermissionRequest","cwd":"/w/app","tool_name":"Bash","tool_input":{"command":"rm -rf build"}}"#,
+        &[("RT_SESSION", "1")],
+    );
+    assert!(out.status.success());
+    let alert = ws.expect("alert");
+    for part in [r#""session":1,"#, r#""kind":"needs""#, r#""title":"Claude needs you · app""#, r#""body":"rm -rf build""#] {
+        assert!(alert.contains(part), "{part} in {alert}");
+    }
+    let (status, _, polled) = poll.join().unwrap();
+    let polled = String::from_utf8_lossy(&polled);
+    assert!(status.contains(" 200 ") && polled.contains(r#""kind":"needs""#), "{polled}");
+    assert_eq!(num_field(&polled, "next"), Some(next + 1), "{polled}");
+    ws.input("exit\r");
+    ws.expect("exit");
 }
 
 #[test]

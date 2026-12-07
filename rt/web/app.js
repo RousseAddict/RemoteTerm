@@ -1,7 +1,8 @@
 // rt remote page: pair once, list sessions, attach to one with xterm.js.
 // Protocol (WebSocket /ws): text commands to the server (`auth`, `pair`, `list`, `attach`,
-// `new`, `resize`, `detach`, agent actions, `time add SECS|none`), JSON text back, terminal
-// output as binary frames, keyboard input as binary frames.
+// `new`, `resize`, `detach`, agent actions, `time add SECS|none`), JSON text back (including
+// `alert` when a Claude session needs you or is done), terminal output as binary frames,
+// keyboard input as binary frames.
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -13,6 +14,15 @@ const store = {
 const isTouch = matchMedia('(pointer: coarse)').matches;
 const pointerEvents = 'PointerEvent' in window; // LEGACY(ios12): iOS 13+; iOS 12 (the iPhone 5s app) has touch events only
 const encoder = new TextEncoder();
+
+// Inside the iPhone app (ios/): `window.rtApp` says what it can do, messages go to it through
+// WebKit. The app notifies alerts while it runs in the background, so it gets the device token
+// (to ask the Mac for alerts itself) and the sessions muted here.
+const rtApp = window.rtApp || null;
+function tellApp(kind, message) {
+  if (!rtApp) return; // an older app logs every message: never hand it the token
+  try { window.webkit.messageHandlers.rt.postMessage({ kind, message: String(message) }); } catch { /* not in the app */ }
+}
 
 const state = {
   ws: null,
@@ -36,13 +46,11 @@ const state = {
   ctrl: false,
   view: null,
   skew: 0,             // Mac clock minus ours, in seconds (times in messages are the Mac's)
-  prevStates: null,    // session id -> Claude state, to alert on changes
   banner: null,        // { id, kind } of the alert banner shown
   answeredSig: '',     // menu just answered (hidden until another one shows)
   peek: null,          // session id shown in the peek sheet
   sent: null,          // last message sent from the peek sheet: { id, at, busy }
   seen: new Set(),     // results already looked at (no longer sorted first)
-  macInput: 0,         // last keystroke typed on the Mac (Unix time)
   until: null,         // when the Mac turns remote access off (Unix time), null: no limit
 };
 
@@ -230,7 +238,8 @@ function onMessage(m) {
       state.device = m.device || '';
       $('menu-device').textContent = state.device ? `Paired as “${state.device}”${m.host ? ` with ${m.host}` : ''}.` : '';
       state.skew = m.now ? m.now - Date.now() / 1000 : 0;
-      state.prevStates = null; // no alerts for what happened while disconnected
+      tellApp('auth', state.token);
+      tellApp('mute', JSON.stringify([...muted]));
       setConn('up');
       if (state.agent) state.agent.stale = true; // the server forgot our view: ask again
       state.agentAsked = null;
@@ -247,15 +256,19 @@ function onMessage(m) {
       break;
     case 'sessions':
       state.sessions = m.list || [];
-      state.macInput = m.mac_input || 0;
       if ('until' in m) state.until = m.until;
       renderTimer();
-      notifyChanges();
+      bannerStillTrue();
+      pruneMuted();
+      openPending();
       if (state.view === 'session') sessionChanged();
       renderList();
       renderPeek();
       updateApproval();
       updateDocTitle();
+      break;
+    case 'alert':
+      onAlert(m);
       break;
     case 'answered':
       showToast(`Answered: ${m.label}`);
@@ -395,6 +408,7 @@ function show(view) {
   $('keys').hidden = !L.termShown;
   $('compose').hidden = !L.termShown || !$('compose-btn').classList.contains('on');
   $('back').hidden = !inSession;
+  $('menu-btn').hidden = view === 'pair'; // nothing in it before pairing
   if (!inSession) {
     setTitle(null);
     terminal.blur();
@@ -440,8 +454,6 @@ function age(s) {
 const CLAUDE_LABEL = { needs: 'needs you', working: 'working', done: 'done', idle: 'ready', error: 'error' };
 const NEED_LABEL = { permission: 'permission', question: 'question', plan: 'plan to approve' };
 const QUIET_AFTER = 120;  // a working agent silent this long shows "quiet"
-const FINISHED_MIN = 30;  // only turns at least this long ping when they finish
-const MAC_PRESENCE = 60;  // no alerts while someone typed on the Mac this recently
 // Claude's internal mode names, as its status line words them.
 const MODE_NAME = { default: 'manual mode', acceptEdits: 'accept edits', plan: 'plan mode', auto: 'auto mode', bypassPermissions: 'bypass permissions' };
 const modeName = (c) => c.screen_mode || MODE_NAME[c.mode] || c.mode || '';
@@ -450,7 +462,6 @@ const DANGER = /\brm\s+-[a-z]*(rf|fr)|\brm\s+-[a-z]*r[a-z]*\s+-[a-z]*f|git\s+pus
 
 const nowSec = () => Date.now() / 1000 + state.skew;
 const ago = (since) => age(Math.max(0, Math.round(nowSec() - since)));
-const macActive = () => state.macInput > 0 && nowSec() - state.macInput < MAC_PRESENCE;
 const findSession = (id) => state.sessions.find((x) => String(x.id) === String(id));
 const doneKey = (s) => `${s.id}:${s.claude && s.claude.since}`;
 const firstLine = (t) => (t || '').split('\n').find((l) => l.trim()) || '';
@@ -845,41 +856,67 @@ $('peek-close').addEventListener('click', closePeek);
 $('peek-backdrop').addEventListener('click', closePeek);
 renderQuick();
 
-// --- Alerts: once per change, not for what you're looking at, not while you're at the Mac
+// --- Alerts: the Mac decides when (src/alerts.rs: needs you, error, done after a long turn, not
+// while someone types on the Mac); the page shows them unless you're looking at that session or
+// muted it here. In the background the page is asleep: the iPhone app notifies instead.
 
-function notifyChanges() {
-  const prev = state.prevStates;
-  const next = new Map(state.sessions.map((s) => [s.id, s.claude ? s.claude.state : '']));
-  state.prevStates = next;
-  if (state.banner && next.get(state.banner.id) !== state.banner.kind) hideBanner();
-  if (!prev) return; // first list after (re)connecting
-  for (const s of state.sessions) {
-    const was = prev.get(s.id) || '';
-    const c = s.claude;
-    const now = c ? c.state : '';
-    if (now === was || document.hidden) continue;
-    const watching = (state.view === 'session' && String(state.open) === String(s.id) && !(state.agent && state.agent.past)) || String(state.peek) === String(s.id);
-    if (watching || macActive()) continue;
-    if (now === 'needs' || now === 'error') {
-      beep('needs');
-      showBanner(s, now);
-    } else if (now === 'done' && was === 'working' && c.since - c.turn >= FINISHED_MIN) {
-      beep('done');
-      showBanner(s, 'done');
-    }
-  }
+const sessionKey = (id, created) => `${id}@${created}`; // session numbers are reused
+const muted = new Set((() => { try { return JSON.parse(store.get('rt.mute')) || []; } catch { return []; } })());
+const isMuted = (s) => muted.has(sessionKey(s.id, s.created));
+function setMuted(s, on) {
+  const key = sessionKey(s.id, s.created);
+  if (on) muted.add(key); else muted.delete(key);
+  saveMuted();
+}
+function saveMuted() {
+  store.set('rt.mute', JSON.stringify([...muted]));
+  tellApp('mute', JSON.stringify([...muted]));
+}
+// Forget sessions that ended (only from a list that has sessions: an empty one may be a restart).
+function pruneMuted() {
+  if (!state.sessions.length) return;
+  const live = new Set(state.sessions.map((s) => sessionKey(s.id, s.created)));
+  const before = muted.size;
+  for (const k of [...muted]) if (!live.has(k)) muted.delete(k);
+  if (muted.size !== before) saveMuted();
+}
+
+function onAlert(a) {
+  if (document.hidden || muted.has(sessionKey(a.session, a.created))) return;
+  const id = String(a.session);
+  const watching = (state.view === 'session' && String(state.open) === id && !(state.agent && state.agent.past)) || String(state.peek) === id;
+  if (watching) return;
+  beep(a.kind === 'done' ? 'done' : 'needs');
+  showBanner(a);
+}
+
+// A banner goes away once its session moved on (answered at the Mac, new turn…).
+function bannerStillTrue() {
+  const b = state.banner;
+  if (!b) return;
+  const s = findSession(b.id);
+  if (!s || !s.claude || s.claude.state !== b.kind) hideBanner();
+}
+
+// The app opens the session of a tapped notification (the page may still be loading).
+let pendingOpen = null;
+window.rtOpen = (id) => { pendingOpen = String(id); openPending(); };
+function openPending() {
+  if (pendingOpen === null || !state.ready || !findSession(pendingOpen)) return;
+  const id = pendingOpen;
+  pendingOpen = null;
+  if (state.view !== 'session' || String(state.open) !== id) openPeek(id);
 }
 
 let bannerTimer = null;
-function showBanner(s, kind) {
-  const titles = { needs: `Claude needs you · ${project(s)}`, error: `Claude stopped with an error · ${project(s)}`, done: `Claude is done · ${project(s)}` };
-  $('banner-title').textContent = titles[kind];
-  $('banner-text').textContent = statusLine(s);
-  $('banner').className = kind;
+function showBanner(a) {
+  $('banner-title').textContent = a.title;
+  $('banner-text').textContent = a.body;
+  $('banner').className = a.kind;
   $('banner').hidden = false;
-  state.banner = { id: s.id, kind };
+  state.banner = { id: a.session, kind: a.kind };
   clearTimeout(bannerTimer);
-  if (kind === 'done') bannerTimer = setTimeout(hideBanner, 10000);
+  if (a.kind === 'done') bannerTimer = setTimeout(hideBanner, 10000);
 }
 function hideBanner() {
   $('banner').hidden = true;
@@ -1167,7 +1204,25 @@ function sendCompose() {
 }
 
 function closeMenu() { $('menu').hidden = true; }
-$('menu-btn').addEventListener('click', (e) => { e.stopPropagation(); $('menu').hidden = !$('menu').hidden; });
+function syncMenu() {
+  const inSession = state.view === 'session';
+  const s = inSession ? findSession(state.open) : null;
+  const shown = { main: !inSession, term: inSession && !$('view-term').hidden, claude: !!(s && s.claude) };
+  for (const el of $('menu').querySelectorAll('[data-in]')) el.hidden = !shown[el.dataset.in];
+  if (!state.ready) $('menu-remote').hidden = true; // nothing to change while not connected
+  if (s && s.claude) $('menu-notify').setAttribute('aria-checked', String(!isMuted(s)));
+}
+$('menu-btn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  if ($('menu').hidden) syncMenu();
+  $('menu').hidden = !$('menu').hidden;
+});
+$('menu-notify').addEventListener('click', () => {
+  const s = findSession(state.open);
+  if (!s) return;
+  setMuted(s, !isMuted(s));
+  syncMenu();
+});
 document.addEventListener('click', (e) => { if (!$('menu').contains(e.target) && e.target !== $('menu-btn')) closeMenu(); });
 
 function setFont(size) {
@@ -1193,6 +1248,12 @@ for (const b of document.querySelectorAll('#tabs button')) {
 const onWide = () => { if (state.view === 'session') show('session'); };
 if (wideScreen.addEventListener) wideScreen.addEventListener('change', onWide); else wideScreen.addListener(onWide);
 $('retry').addEventListener('click', () => { state.retry = 0; connect(); });
+// In the app, the pairing QR code is scanned right here (the Camera app would open Safari).
+if (rtApp && rtApp.scan) {
+  $('pair-help').innerHTML = 'On the Mac, run <code>rt remote pair</code>, then scan the QR code it shows, or type its code:';
+  $('pair-scan').hidden = false;
+  $('pair-scan').addEventListener('click', () => tellApp('scan', ''));
+}
 $('pair-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const code = $('pair-code').value.replace(/[^A-Za-z0-9]/g, '');

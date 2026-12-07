@@ -1,5 +1,7 @@
 #import "TerminalViewController.h"
+#import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
+#import "AlertWatcher.h"
 #import "ConnectView.h"
 #import "ScannerViewController.h"
 #import "ServerAddress.h"
@@ -23,7 +25,8 @@ static void *RTScrollContext = &RTScrollContext;
 
 @end
 
-@interface TerminalViewController () <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate>
+@interface TerminalViewController () <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate,
+                                      UNUserNotificationCenterDelegate>
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) WKWebView *popup;
 @property (nonatomic, strong) ConnectView *connectView;
@@ -36,6 +39,8 @@ static void *RTScrollContext = &RTScrollContext;
 @property (nonatomic, strong) NSDate *lastCrash;
 @property (nonatomic, copy) NSString *firstError;
 @property (nonatomic) NSInteger startErrors;
+@property (nonatomic, strong) AlertWatcher *alerts;
+@property (nonatomic, strong) NSNumber *pendingOpen;
 @end
 
 @implementation TerminalViewController
@@ -55,10 +60,12 @@ static void *RTScrollContext = &RTScrollContext;
     self.view.backgroundColor = RTBackgroundColor();
     [self buildWebView];
     [self buildOverlays];
-    [NSNotificationCenter.defaultCenter addObserver:self
-                                           selector:@selector(keyboardWillChangeFrame:)
-                                               name:UIKeyboardWillChangeFrameNotification
-                                             object:nil];
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(keyboardWillChangeFrame:) name:UIKeyboardWillChangeFrameNotification object:nil];
+    [center addObserver:self selector:@selector(didEnterBackground) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [center addObserver:self selector:@selector(willEnterForeground) name:UIApplicationWillEnterForegroundNotification object:nil];
+    UNUserNotificationCenter.currentNotificationCenter.delegate = self;
+    self.alerts = [[AlertWatcher alloc] init];
 
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:RTServerKey];
     NSURL *url = saved.length ? [ServerAddress URLFromInput:saved] : nil;
@@ -76,6 +83,11 @@ static void *RTScrollContext = &RTScrollContext;
     config.dataDetectorTypes = WKDataDetectorTypeNone;
     config.applicationNameForUserAgent = @"Mobile/15E148 rtapp/1.0";
 
+    NSString *features = [NSString stringWithFormat:@"window.rtApp = { scan: %@, notify: true };",
+                                                    [ScannerViewController isAvailable] ? @"true" : @"false"];
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:features
+                                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                                    forMainFrameOnly:YES]];
     NSString *bridgePath = [NSBundle.mainBundle pathForResource:@"bridge" ofType:@"js"];
     NSString *bridge = bridgePath ? [NSString stringWithContentsOfFile:bridgePath encoding:NSUTF8StringEncoding error:NULL] : nil;
     if (bridge != nil) {
@@ -247,6 +259,9 @@ static void *RTScrollContext = &RTScrollContext;
 
 - (void)connectToURL:(NSURL *)url {
     [self.view endEditing:YES];
+    if (self.server == nil || ![ServerAddress URL:url sharesOriginWith:self.server]) {
+        self.alerts.token = nil;
+    }
     self.server = [ServerAddress originOf:url];
     [NSUserDefaults.standardUserDefaults setObject:self.server.absoluteString forKey:RTServerKey];
     [self load:url];
@@ -303,16 +318,34 @@ static void *RTScrollContext = &RTScrollContext;
     return YES;
 }
 
-#pragma mark - Page errors
+#pragma mark - Messages from the page
 
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
     NSDictionary *body = [message.body isKindOfClass:NSDictionary.class] ? message.body : nil;
     NSString *kind = [body[@"kind"] isKindOfClass:NSString.class] ? body[@"kind"] : @"";
     NSString *text = [body[@"message"] isKindOfClass:NSString.class] ? body[@"message"] : @"";
-    NSLog(@"page %@: %@", kind, text);
-    if ([kind isEqualToString:@"load"]) {
+    NSURL *page = self.webView.URL;
+    BOOL fromMac = message.frameInfo.isMainFrame && page != nil && self.server != nil && [ServerAddress URL:page sharesOriginWith:self.server];
+    NSLog(@"page %@: %@", kind, [kind isEqualToString:@"auth"] ? @"(token)" : text);
+    if ([kind isEqualToString:@"auth"] && fromMac && text.length > 0) {
+        self.alerts.server = self.server;
+        self.alerts.token = text;
+        [self.alerts requestPermission];
+    } else if ([kind isEqualToString:@"mute"] && fromMac) {
+        id list = [NSJSONSerialization JSONObjectWithData:[text dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data] options:0 error:NULL];
+        NSMutableSet *muted = [NSMutableSet set];
+        for (id key in [list isKindOfClass:NSArray.class] ? list : @[]) {
+            if ([key isKindOfClass:NSString.class]) {
+                [muted addObject:key];
+            }
+        }
+        self.alerts.muted = muted;
+    } else if ([kind isEqualToString:@"scan"] && fromMac && self.presentedViewController == nil && [ScannerViewController isAvailable]) {
+        [self scan];
+    } else if ([kind isEqualToString:@"load"]) {
         self.pageLoaded = YES;
         [self tellPageAboutKeyboard];
+        [self openPendingSession];
     } else if ([kind isEqualToString:@"error"] && !self.pageLoaded) {
         self.startErrors += 1;
         if (self.firstError == nil) {
@@ -325,6 +358,45 @@ static void *RTScrollContext = &RTScrollContext;
                                                     UIDevice.currentDevice.systemVersion, self.firstError, more]];
     }
 }
+
+#pragma mark - Alerts and notifications
+
+- (void)didEnterBackground {
+    [self.alerts start];
+}
+
+- (void)willEnterForeground {
+    [self.alerts stop];
+    [UNUserNotificationCenter.currentNotificationCenter removeAllDeliveredNotifications];
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    completionHandler(UNNotificationPresentationOptionNone);
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))completionHandler {
+    NSNumber *session = response.notification.request.content.userInfo[@"session"];
+    if ([session isKindOfClass:NSNumber.class]) {
+        self.pendingOpen = session;
+        [self openPendingSession];
+    }
+    completionHandler();
+}
+
+- (void)openPendingSession {
+    if (self.pendingOpen == nil || !self.pageLoaded) {
+        return;
+    }
+    NSString *script = [NSString stringWithFormat:@"window.rtOpen && window.rtOpen(%lld)", self.pendingOpen.longLongValue];
+    self.pendingOpen = nil;
+    [self.webView evaluateJavaScript:script completionHandler:nil];
+}
+
+#pragma mark - Banner
 
 - (void)showBanner:(NSString *)text {
     self.bannerLabel.text = text;

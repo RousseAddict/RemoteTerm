@@ -6,8 +6,9 @@ Xcode project, built on build-mac by `ios/build.sh`, ad-hoc signed, sideloaded. 
 the app's sources carry no comments (a sibling app's rule), except `LEGACY(ios12)` markers.
 
 Status 2026-12-06: built and verified on build-mac (Xcode 13.2.1, SDK 15.2) and in the iOS 15.2
-simulator on an iPhone SE (1st gen) profile, i.e. the 5s screen. **Not yet run on the 5s itself**
-(see §8).
+simulator on an iPhone SE (1st gen) profile, i.e. the 5s screen. 2026-12-07: in use on the 5s
+(iOS 12.5.8); added notifications while in the background and the QR scan on the page's pairing
+screen (§4).
 
 ## 1. What it is, and why a wrapper
 
@@ -24,7 +25,8 @@ What the app adds over Safari / a home-screen web app:
 | The web view shrinks above the keyboard | iOS 12 has no `visualViewport`: in Safari the page can't tell where the keyboard is |
 | `confirm()`/`alert()` as native dialogs | WKWebView drops them otherwise (`confirm` returns false): Forget device, mode switch, no time limit |
 | Reload when iOS kills the web process | on 1 GB the WebContent process is killed in the background; without this the screen stays white (a second kill within 10 s shows the error screen instead of looping) |
-| QR pairing in the app | the Camera app would open Safari, not the app |
+| QR pairing in the app, also from the page's "Pair this device" screen | the Camera app would open Safari, not the app |
+| Notifications for ~3 min after leaving the app | the page sleeps in the background; the app asks the Mac itself (§4) |
 | Native error screen | "Could not reach 192.168.1.20:7681…" instead of a blank page |
 | Page errors reported | errors before the page's `load` show a red banner (the first error, i.e. the cause, plus a count of the others) and go to the system log (`page error: …`) |
 
@@ -90,9 +92,9 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
 
 ## 4. Native details worth knowing
 
-- **ATS**: `NSAllowsArbitraryLoadsInWebContent` only. All traffic is web content (the server is
-  plain HTTP on the LAN, later HTTPS by name), so the app needs no broader exception. Never add
-  `NSAllowsArbitraryLoads` next to it: since iOS 10 the narrower key makes the broad one ignored
+- **ATS**: `NSAllowsArbitraryLoadsInWebContent` for the page, and `NSAllowsLocalNetworking` for
+  the app's own requests (the alert poll, plain HTTP to the Mac on the LAN). Never add
+  `NSAllowsArbitraryLoads` next to them: since iOS 10 the narrower keys make the broad one ignored
   anyway.
 - **Addresses**: `192.168.1.20:7681`, `mac.local:7681`, `http://…`, or the pairing link itself
   (the QR code is all upper case: `HTTP://MAC.LOCAL:7681/P/CODE`). Scheme and host are lower-cased,
@@ -116,6 +118,26 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
   dialog, a `focus()` iOS refused), and a tap must then bring the keyboard back, not "close" it.
   In a browser `rtKeyboard` is never called and the focus decides, as before.
 - **User agent**: `… Mobile/15E148 rtapp/1.0`; the page shows the device as "iPhone app".
+- **Page ↔ app contract** (the app's sources carry no comments, so it is written here):
+  - app → page: `window.rtApp = { scan, notify }` before the page's scripts (what the app can do;
+    an older app has none, and the page then shows nothing app-specific); `window.rtKeyboard(bool)`;
+    `window.rtOpen(session)` when a notification is tapped (sent after the page's `load`; the page
+    opens that session's peek sheet once it has the session list).
+  - page → app (`webkit.messageHandlers.rt`, `{kind, message}`): `load`, `error`, `console` (bridge.js);
+    `auth` (the device token, after each authentication), `mute` (JSON list of `"id@created"`),
+    `scan` (open the QR scanner) from app.js. The app accepts `auth`, `mute` and `scan` only from the
+    main frame of the saved Mac's origin, never logs the token, and forgets it when you change Mac.
+- **Notifications**: the Mac decides what is worth an alert (`rt/src/alerts.rs`: needs you, error,
+  done after a turn of 30 s or more, nothing while someone types on the Mac) and pushes it to the
+  page, which shows its banner. In the background the page is suspended, so `AlertWatcher` asks
+  for a background task (iOS 12 grants about 3 minutes, iOS 13+ 30 s) and long-polls
+  `GET /alerts/N` (`Authorization: Bearer <token>`, answered within 25 s) until it expires; each
+  alert becomes a local notification (one per session, a newer one replaces it), unless that
+  session is muted in the page (`⋯` › Notifications, stored per device). Back in the foreground the
+  poll stops and delivered notifications are cleared: the page shows the state. Permission is
+  asked right after the first authentication. Why not APNs: real push (phone locked for long,
+  app closed, away from home) needs an App ID with push, an APNs key on the Mac and a test that
+  push works for an AppSync-installed app; set aside on 2026-12-07 in favour of this.
 - **Menu**: a three-finger long press: Reload, Scan a pairing QR code, Change Mac.
 - **Entitlements** (`RemoteTerm.entitlements`, device builds only): `application-identifier` and
   `get-task-allow`. The latter lets Safari's Web Inspector (Develop menu) attach to the page on the
@@ -157,7 +179,7 @@ server still serves the ES2021 xterm.js, and the app shows the red "page failed 
 Safari 12 xterm build. Once the 5s is retired: delete those and serve `vendor/xterm.js` again.
 
 Not legacy, keep: Objective-C (no runtime to embed on any Xcode), the native dialogs, the
-web-process reload, the accessory bar removal, the error screen, QR pairing.
+web-process reload, the accessory bar removal, the error screen, QR pairing, background alerts.
 
 ## 8. Verified, and what is left for the device
 
@@ -173,6 +195,14 @@ Verified:
   pairing, terminal rendering, typing, key bar by touch with the focus kept, no errors. Same flow
   with the modern APIs. Flex-gap rules and the EXIF parser checked separately.
 - `cargo test`: 61 tests pass; the server test now checks that `/xterm.js` is the Safari 12 build.
+- 2026-12-07, notifications and menus: alert rules unit-tested (first list, done threshold, Mac
+  presence, reused session numbers) and end to end (WebSocket `alert` + `GET /alerts/N` long poll,
+  401 without a paired token); 67 tests. Page at 320×568 without the iOS 12-missing APIs: scan
+  button in the app's pairing screen, `⋯` menu per screen, banner from a server alert, muted session
+  stays silent, `rtOpen`. Simulator (iOS 15.2): the permission prompt right after pairing; in the
+  background the app received the alert 4 s after the hook and the background task ended cleanly
+  at expiry; the page resumed on return. Not seen yet: a notification actually displayed (the
+  simulator prompt was not answered) and the 3-minute window on iOS 12.
 
 Not testable without the 5s (no iOS 12 simulator runtime on build-mac; the 5s was not connected):
 real Safari 12.1 parsing/rendering, keyboard show/hide and the frame shrink, accessory bar removal,

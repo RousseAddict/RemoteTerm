@@ -6,6 +6,7 @@
 //! live stream.
 
 pub mod agent;
+pub mod alerts;
 pub mod claude;
 pub mod client;
 pub mod daemon;

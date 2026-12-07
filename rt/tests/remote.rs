@@ -456,6 +456,96 @@ fn the_time_limit_can_be_changed_while_on() {
     ws.expect("sessions");
 }
 
+/// Write a transcript where Claude Code keeps them (under the test HOME).
+fn put_transcript(env: &TestEnv, name: &str, text: &str) -> std::path::PathBuf {
+    let dir = env.home.join(".claude").join("projects").join("-work-spike");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    fs::write(&path, text).unwrap();
+    path
+}
+
+/// Tell rt that Claude in session 1 writes to `transcript`, as Claude's SessionStart hook does.
+fn claude_started(env: &TestEnv, transcript: &std::path::Path, source: &str) {
+    let payload = format!(
+        r#"{{"hook_event_name":"SessionStart","source":"{source}","cwd":"/work/spike","transcript_path":{}}}"#,
+        rt::json::quote(&transcript.to_string_lossy())
+    );
+    assert!(env.rt_with(&["hook"], &payload, &[("RT_SESSION", "1")]).status.success());
+}
+
+const RECORDED: &str = include_str!("fixtures/transcript-2.1.322.jsonl");
+const AFTER_CLEAR: &str = include_str!("fixtures/transcript-2.1.322-after-clear.jsonl");
+const FIRST_ID: &str = "0555ec22-80ea-4664-8335-3ccc3eb50c66";
+const SECOND_ID: &str = "74eb8fb9-d355-498e-baf3-17f6655cbdce";
+
+#[test]
+fn the_agent_tab_follows_claudes_transcript() {
+    let env = TestEnv::new("remote-agent");
+    let mut mac = Conn::attach(&env, env.req(true, "", 24, 80));
+    mac.send("echo ready-$((1+1)); sleep 60\n");
+    mac.wait_for("ready-2");
+    // Claude has written the first turns so far.
+    let lines: Vec<&str> = RECORDED.lines().collect();
+    let split = lines.iter().position(|l| l.contains("Use a sub-agent")).unwrap();
+    let first = put_transcript(&env, &format!("{FIRST_ID}.jsonl"), &(lines[..split].join("\n") + "\n"));
+    let remote = Remote::on(&env, &[]);
+    let (mut ws, _) = remote.pair("Phone");
+
+    assert!(ws.expect_error("agent 1").contains("Claude isn't running"), "no Claude yet");
+    claude_started(&env, &first, "startup");
+    ws.text("agent 1");
+    let open = ws.expect("agent");
+    assert_eq!((field(&open, "file"), field(&open, "title")), (FIRST_ID.to_string(), "Calc.py test failure fix".to_string()));
+    assert!(open.contains(r#""k":"you","text":"Read calc.py"#) && open.contains(r#""name":"Edit","what":"calc.py","st":"ok","add":1,"del":1"#), "{open}");
+    assert!(!open.contains("Use a sub-agent") && !open.contains("originalFile"), "{open}");
+
+    // Claude writes more: only the new items are pushed, within about a second.
+    let mut f = fs::OpenOptions::new().append(true).open(&first).unwrap();
+    writeln!(f, "{}", lines[split..].join("\n")).unwrap();
+    drop(f);
+    let pushed = ws.expect("agent_items");
+    assert!(pushed.contains("Use a sub-agent") && !pushed.contains("Read calc.py"), "{pushed}");
+    let mut all = pushed;
+    while !all.contains("Conversation compacted") {
+        all.push_str(&ws.expect("agent_items"));
+    }
+
+    // A step's details, on tap.
+    ws.text("step toolu_011qywfUZFt6vbERU4NopfWz");
+    let step = ws.expect("step");
+    assert!(step.contains(r#""-    return a - b","+    return a + b""#), "{step}");
+    assert!(ws.expect_error("step toolu_unknown").contains("no longer available"));
+
+    // /clear: Claude starts a new file and the tab follows it.
+    let second = put_transcript(&env, &format!("{SECOND_ID}.jsonl"), AFTER_CLEAR);
+    claude_started(&env, &second, "clear");
+    let switched = ws.expect("agent");
+    assert_eq!(field(&switched, "file"), SECOND_ID);
+    assert!(switched.contains(r#""k":"cmd","name":"/clear""#) && switched.contains("ready for more"), "{switched}");
+
+    // Past conversations of the project, newest first, and opening one read-only.
+    ws.text("history 1");
+    let history = ws.expect("history");
+    assert_eq!(field(&history, "current"), SECOND_ID);
+    let (a, b) = (history.find("Ready for more").unwrap(), history.find("Calc.py test failure fix").unwrap());
+    assert!(a < b, "newest first: {history}");
+    ws.text(&format!("past 1 {FIRST_ID}.jsonl"));
+    let past = ws.expect("agent");
+    assert!(past.contains(r#""past":true"#) && past.contains("Calc.py test failure fix"), "{past}");
+
+    // Nothing outside Claude's projects folder, whatever the hook or the page says.
+    for bad in ["../../../.ssh/id_rsa", "x.jsonl", "../-work-spike/../../../secret.jsonl"] {
+        assert!(ws.expect_error(&format!("past 1 {bad}")).contains("isn't available"), "{bad}");
+    }
+    let outside = env.home.join("secret.jsonl");
+    fs::write(&outside, RECORDED).unwrap();
+    claude_started(&env, &outside, "resume");
+    assert!(ws.expect_error("agent 1").contains("No conversation to show"));
+    ws.text("agent_close");
+    mac.send("\x03");
+}
+
 #[test]
 fn the_page_is_told_when_claude_needs_you() {
     let env = TestEnv::new("remote-claude");

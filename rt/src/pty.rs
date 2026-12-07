@@ -6,7 +6,26 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 /// Variables the new shell must set itself.
-const DROPPED_ENV: &[&str] = &["RT_SESSION", "PWD", "OLDPWD", "SHLVL", "_"];
+/// Never passed on to a new session: rt's own, the shell's, and the markers of a Claude Code
+/// session (a terminal session is never Claude's child; inherited, they turn off its
+/// transcript and point it at the wrong session).
+const DROPPED_ENV: &[&str] = &[
+    "RT_SESSION",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "_",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+];
 
 fn openpty(rows: u16, cols: u16) -> io::Result<(OwnedFd, OwnedFd)> {
     let (mut m, mut s) = (0, 0);

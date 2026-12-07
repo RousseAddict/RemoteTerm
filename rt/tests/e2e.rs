@@ -216,3 +216,15 @@ fn printing_commands_end_quietly_when_the_reader_goes_away() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("panicked"), "no panic on a broken pipe: {err}");
 }
+
+#[test]
+fn a_session_never_inherits_claude_codes_session_markers() {
+    let env = TestEnv::new("claude-markers");
+    let mut req = env.req(true, "", 24, 80);
+    req.env.extend(["CLAUDECODE=1", "CLAUDE_CODE_SESSION_ID=abc", "CLAUDE_CODE_CHILD_SESSION=1", "KEEP_ME=yes"].map(String::from));
+    let mut a = Conn::attach(&env, req);
+    a.send("echo \"[${CLAUDECODE:-none} ${CLAUDE_CODE_SESSION_ID:-none} ${CLAUDE_CODE_CHILD_SESSION:-none} $KEEP_ME]\"\n");
+    a.wait_for("[none none none yes]");
+    a.send("exit\n");
+    a.out.wait_closed();
+}

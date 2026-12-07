@@ -5,6 +5,7 @@
 //! remote server) attach over a Unix socket: they get a snapshot of the current screen, then the
 //! live stream.
 
+pub mod agent;
 pub mod claude;
 pub mod client;
 pub mod daemon;

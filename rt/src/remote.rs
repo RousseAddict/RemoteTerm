@@ -14,7 +14,7 @@
 //! - Optional auto-off time (`--for 2h`) in `remote.until`: the server exits when it's reached.
 //!   It can be changed while on, from the Mac (`rt remote on --for/--no-limit`) or from a paired
 //!   device (`time add SECS`, `time none`).
-use crate::{claude, client};
+use crate::{agent, claude, client, json};
 use crate::paths::Paths;
 use crate::proto::{self, AttachReq, ClientKind, Dec};
 use crate::ws::{self, Message, json_str};
@@ -662,6 +662,9 @@ struct Conn {
     device: Option<String>,
     /// False once the connection is closing (stops its helper threads).
     alive: Arc<AtomicBool>,
+    /// The transcript shown in the page's Agent tab. Agent messages are sent while holding this
+    /// lock, so a reset and the updates that follow it reach the page in order.
+    view: Arc<Mutex<Option<agent::View>>>,
 }
 
 fn websocket(ctx: &Arc<Ctx>, mut reader: BufReader<TcpStream>, w: TcpStream, peer: SocketAddr) -> io::Result<()> {
@@ -688,6 +691,7 @@ fn websocket(ctx: &Arc<Ctx>, mut reader: BufReader<TcpStream>, w: TcpStream, pee
         attached: None,
         device: None,
         alive: alive.clone(),
+        view: Arc::new(Mutex::new(None)),
     };
     let result = c.run(&mut reader);
     alive.store(false, Ordering::SeqCst);
@@ -789,6 +793,32 @@ impl Conn {
                 let id = words.next().unwrap_or("").to_string();
                 self.keys(&id, b"\x1b[Z", "mode", r#"{"t":"mode_changed"}"#)
             }
+            // Agent tab: a Claude session's transcript as a timeline.
+            "agent" => {
+                let id = words.next().unwrap_or("").to_string();
+                self.agent_open(&id)
+            }
+            "agent_more" => self.agent_with(|v| v.more().map(Some)),
+            "agent_close" => {
+                *lock(&self.view) = None;
+                Ok(())
+            }
+            "step" => {
+                let tool = words.next().unwrap_or("").to_string();
+                self.agent_with(|v| Ok(Some(v.step(&tool).unwrap_or_else(|| r#"{"t":"error","msg":"These details are no longer available."}"#.into()))))
+            }
+            "history" => {
+                let id = words.next().unwrap_or("").to_string();
+                match self.transcript_of(&id) {
+                    Ok((path, _)) => self.send(&agent::history_json(&id, &path)),
+                    Err(msg) => self.send_error(&msg),
+                }
+            }
+            "past" => {
+                let id = words.next().unwrap_or("").to_string();
+                let name = words.next().unwrap_or("").to_string();
+                self.past_open(&id, &name)
+            }
             // The auto-off time: `time add SECS` (from now if there is none), `time none`.
             "time" => match (words.next(), words.next().and_then(|v| v.parse::<u64>().ok())) {
                 (Some("add"), Some(secs)) if (60..=MAX_TIME_ADD).contains(&secs) => self.set_time(Some(secs)),
@@ -860,6 +890,8 @@ impl Conn {
         self.device = Some(name);
         // Push the session list (with Claude states) whenever it changes, so the page shows
         // "needs you" within a second without polling.
+        let (ctx, out, alive, view) = (self.ctx.clone(), self.out.clone(), self.alive.clone(), self.view.clone());
+        thread::spawn(move || watch_agent(ctx, out, alive, view));
         let (ctx, out, alive) = (self.ctx.clone(), self.out.clone(), self.alive.clone());
         thread::spawn(move || {
             let mut last = String::new();
@@ -879,6 +911,65 @@ impl Conn {
 
     fn sessions_json(&self) -> String {
         sessions_json(&self.ctx.paths)
+    }
+
+    /// The current transcript of session `id` and Claude's folder, if a device may read it.
+    fn transcript_of(&self, id: &str) -> Result<(PathBuf, String), String> {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let c = session_claude(&self.ctx.paths, id).ok_or("Claude isn't running in this session.")?;
+        let path = agent::allowed(Path::new(c.str_of("transcript")), &home).ok_or("No conversation to show for this session yet.")?;
+        Ok((path, c.str_of("cwd").to_string()))
+    }
+
+    fn agent_open(&mut self, id: &str) -> io::Result<()> {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let (path, cwd) = match self.transcript_of(id) {
+            Ok(v) => v,
+            Err(msg) => return self.send_error(&msg),
+        };
+        let mut view = lock(&self.view);
+        match agent::View::open(id, path, &cwd, &home, false, agent::CHUNK) {
+            Ok(mut v) => {
+                let msg = v.full_json();
+                *view = Some(v);
+                self.send(&msg)
+            }
+            Err(e) => {
+                *view = None;
+                self.send_error(&format!("Can't read the conversation: {e}"))
+            }
+        }
+    }
+
+    fn past_open(&mut self, id: &str, name: &str) -> io::Result<()> {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let (current, cwd) = match self.transcript_of(id) {
+            Ok(v) => v,
+            Err(msg) => return self.send_error(&msg),
+        };
+        let Some(path) = agent::past_path(&current, name).and_then(|p| agent::allowed(&p, &home)) else {
+            return self.send_error("That conversation isn't available.");
+        };
+        let mut view = lock(&self.view);
+        match agent::View::open(id, path, &cwd, &home, true, agent::CHUNK) {
+            Ok(mut v) => {
+                let msg = v.full_json();
+                *view = Some(v);
+                self.send(&msg)
+            }
+            Err(e) => self.send_error(&format!("Can't read the conversation: {e}")),
+        }
+    }
+
+    /// Run `f` on the open view and send what it returns.
+    fn agent_with(&mut self, f: impl FnOnce(&mut agent::View) -> io::Result<Option<String>>) -> io::Result<()> {
+        let mut view = lock(&self.view);
+        let Some(v) = view.as_mut() else { return self.send_error("No conversation is open.") };
+        match f(v) {
+            Ok(Some(msg)) => self.send(&msg),
+            Ok(None) => Ok(()),
+            Err(e) => self.send_error(&format!("Can't read the conversation: {e}")),
+        }
     }
 
     /// One line per action taken from a device, in `~/.rt/audit.log` (private).
@@ -1031,6 +1122,42 @@ impl Conn {
             let _ = a.sock.shutdown(Shutdown::Both);
         }
     }
+}
+
+/// Keep the Agent tab of one connection up to date: new lines of the transcript every second,
+/// and the new conversation after `/clear` (the session's transcript path changes).
+fn watch_agent(ctx: Arc<Ctx>, out: Arc<Mutex<TcpStream>>, alive: Arc<AtomicBool>, view: Arc<Mutex<Option<agent::View>>>) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    while alive.load(Ordering::SeqCst) {
+        thread::sleep(PUSH_EVERY);
+        let mut guard = lock(&view);
+        let Some(v) = guard.as_mut() else { continue };
+        let mut msg = None;
+        if !v.past {
+            let now = session_claude(&ctx.paths, &v.session).and_then(|c| agent::allowed(Path::new(c.str_of("transcript")), &home).map(|p| (p, c.str_of("cwd").to_string())));
+            if let Some((path, cwd)) = now.filter(|(p, _)| *p != v.path)
+                && let Ok(mut nv) = agent::View::open(&v.session, path, &cwd, &home, false, agent::CHUNK)
+            {
+                msg = Some(nv.full_json());
+                *v = nv;
+            }
+        }
+        if msg.is_none() {
+            msg = v.poll().unwrap_or(None);
+        }
+        if let Some(m) = msg
+            && ws::write_text(&mut *lock(&out), &m).is_err()
+        {
+            break;
+        }
+    }
+}
+
+/// Claude's state in session `id` (the JSON object the daemon keeps), if Claude is there.
+fn session_claude(paths: &Paths, id: &str) -> Option<json::Value> {
+    let reply = client::request(paths, proto::LIST, "").ok()?;
+    let fields: Vec<&str> = reply.lines().filter_map(|l| l.strip_prefix("session\t")).map(|l| l.split('\t').collect::<Vec<_>>()).find(|f| f.first() == Some(&id))?;
+    json::parse(fields.get(8)?).ok().filter(|c| c.get("state").is_some())
 }
 
 /// The session list as the page's JSON `sessions` message. Claude sessions get what their

@@ -5,7 +5,7 @@
 //   cmd {name, out} · note {text} · turn {ms} · recap {text} · error {text}
 // Messages: `agent` (everything), `agent_items` (new or changed items), `agent_error`, `step`,
 // `commands` (the session's skills, for the slash-command picker), `uploaded` (a photo saved on
-// the Mac: its path goes into the reply box).
+// the Mac: its path goes into the reply box), `history` (the project's conversations).
 // Loaded after app.js, whose helpers it uses ($, el, send, state, findSession…).
 'use strict';
 
@@ -74,7 +74,8 @@ function drawAgent(opts = {}) {
   const box = $('agent-items');
   const before = Number(box.dataset.count || 0);
   box.textContent = '';
-  $('agent-title').textContent = a ? a.title || 'Conversation' : '';
+  $('agent-title').textContent = a ? `${a.past ? 'Past conversation · ' : ''}${a.title || 'Conversation'}` : '';
+  $('agent-history').hidden = !a;
   $('agent-more').hidden = !(a && a.more);
   let count = 0;
   if (!a) {
@@ -312,9 +313,9 @@ function renderAgentLive() {
   }
   const canTalk = !!c && !past;
   $('agent-compose').hidden = !canTalk;
-  const ro = $('agent-readonly');
-  ro.hidden = canTalk;
-  ro.textContent = past ? 'A past conversation (read-only).' : 'Claude is not running in this session.';
+  $('agent-readonly').hidden = canTalk;
+  $('agent-readonly-text').textContent = past ? 'A past conversation (read-only).' : 'Claude is not running in this session.';
+  $('agent-back').hidden = !past || !c;
   if (canTalk) {
     $('agent-stop').hidden = !(c.state === 'working' || c.state === 'needs');
     $('agent-mode').textContent = modeName(c) || 'mode';
@@ -575,6 +576,73 @@ $('photo-input').addEventListener('change', async () => {
     toast("This photo can't be sent (images only, 8 MB at most).");
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Past conversations of the project (the transcripts next to the current one), read-only.
+
+function openHistory() {
+  if (state.open === null) return;
+  const list = $('hist-list');
+  list.textContent = '';
+  list.appendChild(el('p', 'muted', 'Loading…'));
+  $('hist').hidden = false;
+  send(`history ${state.open}`);
+}
+
+function closeHistory() {
+  $('hist').hidden = true;
+}
+
+function onHistory(m) {
+  if (String(m.id) !== String(state.open) || $('hist').hidden) return;
+  const list = $('hist-list');
+  list.textContent = '';
+  const shown = state.agent ? state.agent.file : '';
+  for (const c of m.list || []) {
+    const current = c.file === m.current;
+    const b = el('button', `cmd-row hist-row${c.file === shown ? ' on' : ''}`);
+    b.appendChild(el('div', 'hist-name', c.title || 'Untitled conversation'));
+    const meta = [whenText(c.at), sizeText(c.size)];
+    if (current) meta.push('current');
+    if (c.file === shown) meta.push('shown');
+    b.appendChild(el('div', 'cmd-desc', meta.join(' · ')));
+    b.addEventListener('click', () => {
+      closeHistory();
+      if (c.file === shown) return;
+      if (current) backToCurrent();
+      else send(`past ${state.open} ${c.file}.jsonl`);
+    });
+    list.appendChild(b);
+  }
+  if (!(m.list || []).length) list.appendChild(el('p', 'muted', 'No conversations found.'));
+}
+
+function backToCurrent() {
+  if (state.open === null) return;
+  state.agentAsked = String(state.open);
+  send(`agent ${state.open}`);
+}
+
+// "today 7:46 PM", "yesterday 9:02 AM", "Dec 3, 4:10 PM" (times from the Mac's clock).
+function whenText(unix) {
+  const d = new Date((unix - state.skew) * 1000);
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const day = new Date(d); day.setHours(0, 0, 0, 0);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const days = Math.round((today - day) / 86400000);
+  if (days === 0) return `today ${time}`;
+  if (days === 1) return `yesterday ${time}`;
+  return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
+}
+
+function sizeText(bytes) {
+  return bytes < 1 << 20 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / (1 << 20)).toFixed(1)} MB`;
+}
+
+$('agent-history').addEventListener('click', openHistory);
+$('agent-back').addEventListener('click', backToCurrent);
+$('hist-close').addEventListener('click', closeHistory);
+$('hist-backdrop').addEventListener('click', closeHistory);
 
 // ---------------------------------------------------------------------------------------------
 // Controls

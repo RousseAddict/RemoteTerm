@@ -57,7 +57,10 @@
     <section id="view-agent" class="view" hidden aria-label="Claude's conversation">
       <div id="agent-main">
         <div id="agent-scroll">
-          <div id="agent-title"></div>
+          <div id="agent-head">
+            <span id="agent-title"></span>
+            <button id="agent-history" class="ghost" hidden>History</button>
+          </div>
           <button id="agent-more" class="ghost" hidden>Load earlier</button>
           <div id="agent-items"></div>
           <div id="agent-live" role="status"></div>
@@ -79,7 +82,10 @@
           <span id="agent-receipt" role="status"></span>
         </div>
       </div>
-      <p id="agent-readonly" hidden></p>
+      <div id="agent-readonly" hidden>
+        <span id="agent-readonly-text"></span>
+        <button id="agent-back" class="ghost" hidden>Back to the current conversation</button>
+      </div>
     </section>
 
     <section id="view-term" class="view" hidden>
@@ -156,6 +162,17 @@
         <button id="cmds-close" class="icon" aria-label="Close">✕</button>
       </div>
       <div id="cmds-list"></div>
+    </div>
+  </div>
+
+  <div id="hist" hidden>
+    <div id="hist-backdrop"></div>
+    <div id="hist-sheet" role="dialog" aria-label="Conversations in this project">
+      <div id="hist-head">
+        <span id="hist-title">Conversations in this project</span>
+        <button id="hist-close" class="icon" aria-label="Close">✕</button>
+      </div>
+      <div id="hist-list"></div>
     </div>
   </div>
 

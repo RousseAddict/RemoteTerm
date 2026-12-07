@@ -309,6 +309,7 @@ function onMessage(m) {
     case 'step': onStep(m); break;
     case 'commands': onCommands(m); break;
     case 'uploaded': onUploaded(m); break;
+    case 'history': onHistory(m); break;
   }
 }
 
@@ -829,7 +830,7 @@ function notifyChanges() {
     const c = s.claude;
     const now = c ? c.state : '';
     if (now === was || document.hidden) continue;
-    const watching = (state.view === 'session' && String(state.open) === String(s.id)) || String(state.peek) === String(s.id);
+    const watching = (state.view === 'session' && String(state.open) === String(s.id) && !(state.agent && state.agent.past)) || String(state.peek) === String(s.id);
     if (watching || macActive()) continue;
     if (now === 'needs' || now === 'error') {
       beep('needs');

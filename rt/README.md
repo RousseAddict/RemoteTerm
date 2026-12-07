@@ -129,7 +129,9 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   What Claude is doing right now and the question it waits on (with its options) sit at the bottom; the reply
   box, quick replies, Stop and the mode chip are docked under it. New steps appear within a second; *Load
   earlier* reads further back (the tab starts with the last 1 MB of the conversation). After `/clear` it follows
-  the new conversation.
+  the new conversation. **History** lists the project's other conversations (Claude Code's titles, newest
+  first) and opens one read-only; *Back to the current conversation* returns. Alerts for the live session keep
+  coming while you read an old one.
 - **`/` in the Agent tab** (or typing `/` first in the reply box) opens the slash-command picker: Claude
   Code's useful built-ins (`/compact`, `/clear`, `/init`, `/context`, `/usage`, `/model`, `/resume`, `/rewind`,
   `/status`, `/export`, `/permissions`) and the skills this Claude offers (read from the list Claude Code records

@@ -339,6 +339,27 @@ pre.diff .more { color: var(--muted); display: block; }
 #step-body pre.err { color: #ff9b94; }
 #step-body p.foot { margin-top: 12px; font-size: 12px; color: var(--muted); }
 pre.diff .ctx { display: block; color: var(--muted); }
+/* Slash-command picker */
+#agent-slash { flex: none; width: 40px; height: 40px; padding: 0; font: 600 18px Menlo, ui-monospace, monospace; }
+#cmds { position: fixed; inset: 0; z-index: 32; }
+#cmds-backdrop { position: absolute; inset: 0; background: #000a; }
+#cmds-sheet {
+  position: absolute; left: 0; right: 0; bottom: 0; max-height: 80%; display: flex; flex-direction: column;
+  background: var(--panel); border-top-left-radius: 16px; border-top-right-radius: 16px; border-top: 1px solid var(--line);
+  padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); box-shadow: 0 -10px 40px #000a;
+}
+#cmds-head { flex: none; display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+#cmds-search { flex: 1; min-width: 0; height: 40px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--raise); color: var(--text); font: 16px -apple-system, system-ui, sans-serif; }
+#cmds-close { width: 36px; height: 36px; font-size: 18px; }
+#cmds-list { flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+#cmds-list p.muted { margin: 6px; color: var(--muted); font-size: 14px; }
+.cmds-section { margin: 12px 4px 2px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.cmd-row { display: block; width: 100%; padding: 8px 6px; border: 0; border-radius: 8px; background: none; text-align: left; }
+.cmd-row:active { background: var(--raise); }
+.cmd-top { display: flex; align-items: baseline; gap: 8px; }
+.cmd-name { font: 600 14px Menlo, ui-monospace, monospace; }
+.cmd-tag { padding: 0 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); font-size: 11px; }
+.cmd-desc { margin-top: 2px; font-size: 13px; color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 @media (min-width: 700px) {
-  #step-sheet, #peek-sheet { left: 50%; right: auto; width: 640px; transform: translateX(-50%); }
+  #step-sheet, #peek-sheet, #cmds-sheet { left: 50%; right: auto; width: 640px; transform: translateX(-50%); }
 }

@@ -306,6 +306,7 @@ function onMessage(m) {
     case 'agent_items': onAgentItems(m); break;
     case 'agent_error': onAgentError(m); break;
     case 'step': onStep(m); break;
+    case 'commands': onCommands(m); break;
   }
 }
 
@@ -1182,12 +1183,23 @@ document.addEventListener('visibilitychange', () => {
 // ---------------------------------------------------------------------------------------------
 // Start
 
-(() => {
+// A pairing link (`#pair=CODE`, from the QR code), when the page loads or is already open.
+function pairFromLink() {
   const m = location.hash.match(/pair=([A-Za-z0-9-]+)/);
-  if (m) {
-    state.pairCode = m[1].replace(/-/g, '');
-    history.replaceState(null, '', location.pathname); // the code is single-use: keep it out of history
-  }
+  if (!m) return false;
+  state.pairCode = m[1].replace(/-/g, '');
+  history.replaceState(null, '', location.pathname); // the code is single-use: keep it out of history
+  return true;
+}
+window.addEventListener('hashchange', () => {
+  if (!pairFromLink()) return;
+  if (state.ws) { const ws = state.ws; state.ws = null; ws.close(); } // pair on a fresh connection
+  state.retry = 0;
+  connect();
+});
+
+(() => {
+  pairFromLink();
   layout();
   connect();
 })();

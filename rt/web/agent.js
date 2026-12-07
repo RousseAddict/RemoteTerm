@@ -3,7 +3,8 @@
 // The server reads Claude Code's transcript and sends normalised items (rt/src/transcript.rs):
 //   you {text, queued} · claude {text} · tool {id, name, what, st, add, del, approved, note, end, ms}
 //   cmd {name, out} · note {text} · turn {ms} · recap {text} · error {text}
-// Messages: `agent` (everything), `agent_items` (new or changed items), `agent_error`, `step`.
+// Messages: `agent` (everything), `agent_items` (new or changed items), `agent_error`, `step`,
+// `commands` (the session's skills, for the slash-command picker).
 // Loaded after app.js, whose helpers it uses ($, el, send, state, findSession…).
 'use strict';
 
@@ -407,6 +408,109 @@ function patchBlock(hunks) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Slash-command picker: Claude Code's built-ins worth having on a phone (checked in 2.1.322, with
+// its own descriptions) and the skills this session's Claude offers (from its transcript).
+// `term`: it opens a dialog in Claude Code, so the Terminal tab is shown after sending.
+// `args`: it takes optional text, so it goes into the reply box instead of being sent.
+
+const BUILTINS = [
+  { name: 'compact', desc: 'Free up context by summarizing the conversation so far (add instructions after it)', args: true },
+  { name: 'clear', desc: 'Start a new conversation (the current one stays on disk and can be resumed)', confirm: 'Start a new conversation with Claude? The current one is kept and can be resumed.' },
+  { name: 'init', desc: 'Ask Claude to write a CLAUDE.md about this project' },
+  { name: 'context', desc: 'See how much of the context window is used', term: true },
+  { name: 'usage', desc: 'Session cost, plan usage and activity stats', term: true },
+  { name: 'model', desc: 'Choose the AI model', term: true },
+  { name: 'resume', desc: 'Resume a previous conversation', term: true },
+  { name: 'rewind', desc: 'Go back to an earlier point of the conversation', term: true },
+  { name: 'status', desc: 'Version, model, account and connectivity', term: true },
+  { name: 'export', desc: 'Export the conversation to a file or the clipboard', term: true },
+  { name: 'permissions', desc: 'Manage the allow and deny rules for tools', term: true },
+];
+let skills = null;   // [[name, description]] of the session in skillsFor, null while loading
+let skillsFor = null;
+
+function openCommands() {
+  if (state.open === null) return;
+  $('cmds-search').value = '';
+  $('cmds').hidden = false;
+  if (skillsFor !== String(state.open)) {
+    skills = null;
+    skillsFor = String(state.open);
+    send(`commands ${state.open}`);
+  }
+  drawCommands();
+  if (!isTouch) $('cmds-search').focus(); // on a phone the keyboard would hide the list
+}
+
+function closeCommands() {
+  $('cmds').hidden = true;
+}
+
+function onCommands(m) {
+  if (String(m.id) !== skillsFor) return;
+  skills = m.skills || [];
+  if (!$('cmds').hidden) drawCommands();
+}
+
+function drawCommands() {
+  const q = $('cmds-search').value.trim().replace(/^\//, '').toLowerCase();
+  const list = $('cmds-list');
+  list.textContent = '';
+  const match = (name, desc) => !q || name.toLowerCase().includes(q) || (desc || '').toLowerCase().includes(q);
+  const section = (title) => list.appendChild(el('div', 'cmds-section', title));
+  const row = (name, desc, tag, pick) => {
+    const b = el('button', 'cmd-row');
+    const top = el('div', 'cmd-top');
+    top.appendChild(el('span', 'cmd-name', `/${name}`));
+    if (tag) top.appendChild(el('span', 'cmd-tag', tag));
+    b.appendChild(top);
+    if (desc) b.appendChild(el('div', 'cmd-desc', desc));
+    b.addEventListener('click', pick);
+    list.appendChild(b);
+  };
+  const builtins = BUILTINS.filter((c) => match(c.name, c.desc));
+  if (builtins.length) section('Claude Code');
+  for (const c of builtins) row(c.name, c.desc, c.term ? 'opens in the terminal' : '', () => pickBuiltin(c));
+  const found = (skills || []).filter(([n, d]) => match(n, d));
+  if (skills === null || found.length || !q) section('Your skills');
+  if (skills === null) list.appendChild(el('p', 'muted', 'Loading…'));
+  else if (!skills.length && !q) list.appendChild(el('p', 'muted', 'None found: Claude lists them when a conversation starts.'));
+  for (const [n, d] of found) row(n, d, '', () => pickText(`/${n} `));
+  const known = BUILTINS.some((c) => c.name === q) || (skills || []).some(([n]) => n.toLowerCase() === q);
+  if (q && !known && !builtins.length && !found.length && /^[\w:.-]+$/.test(q)) {
+    section('Other');
+    row(q, 'Put this command in the reply box as typed', '', () => pickText(`/${q} `));
+  }
+}
+
+function pickBuiltin(c) {
+  if (c.confirm && !confirm(c.confirm)) return;
+  if (c.args) { pickText(`/${c.name} `); return; }
+  closeCommands();
+  sayTo(state.open, `/${c.name}`);
+  if (c.term) {
+    state.tab = 'term';
+    show('session');
+    toast(`/${c.name} opens a dialog: answer it in the terminal`);
+  }
+}
+
+// Put a command in the reply box, ready for arguments, then Send.
+function pickText(text) {
+  closeCommands();
+  const t = $('agent-text');
+  t.value = text;
+  agentAutosize();
+  t.focus();
+  t.setSelectionRange(text.length, text.length);
+}
+
+$('agent-slash').addEventListener('click', openCommands);
+$('cmds-search').addEventListener('input', drawCommands);
+$('cmds-close').addEventListener('click', closeCommands);
+$('cmds-backdrop').addEventListener('click', closeCommands);
+
+// ---------------------------------------------------------------------------------------------
 // Controls
 
 $('agent-more').addEventListener('click', () => { send('agent_more'); $('agent-more').hidden = true; });
@@ -435,7 +539,11 @@ function agentAutosize() {
   t.style.height = `${Math.min(t.scrollHeight, window.innerHeight * 0.3)}px`;
 }
 $('agent-send').addEventListener('click', agentSend);
-$('agent-text').addEventListener('input', agentAutosize);
+$('agent-text').addEventListener('input', () => {
+  const t = $('agent-text');
+  if (t.value === '/') { t.value = ''; openCommands(); } // typing "/" first opens the picker
+  agentAutosize();
+});
 $('agent-text').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); agentSend(); }
 });

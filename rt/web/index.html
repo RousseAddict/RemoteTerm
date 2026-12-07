@@ -67,6 +67,7 @@
       <div id="agent-compose">
         <div id="agent-quick" class="quick"></div>
         <div id="agent-row">
+          <button id="agent-slash" class="ghost" aria-label="Slash commands and skills">/</button>
           <textarea id="agent-text" rows="1" placeholder="Reply to Claude… (dictation works)" aria-label="Message to Claude"></textarea>
           <button id="agent-send" class="primary">Send</button>
         </div>
@@ -142,6 +143,17 @@
         <button id="step-close" class="icon" aria-label="Close">✕</button>
       </div>
       <div id="step-body"></div>
+    </div>
+  </div>
+
+  <div id="cmds" hidden>
+    <div id="cmds-backdrop"></div>
+    <div id="cmds-sheet" role="dialog" aria-label="Slash commands and skills">
+      <div id="cmds-head">
+        <input id="cmds-search" type="search" placeholder="Search commands and skills" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Search">
+        <button id="cmds-close" class="icon" aria-label="Close">✕</button>
+      </div>
+      <div id="cmds-list"></div>
     </div>
   </div>
 

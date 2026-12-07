@@ -820,6 +820,13 @@ impl Conn {
                 let name = words.next().unwrap_or("").to_string();
                 self.past_open(&id, &name)
             }
+            // Slash-command picker: the skills this session's Claude offers.
+            "commands" => {
+                let id = words.next().unwrap_or("").to_string();
+                let home = std::env::var("HOME").unwrap_or_default();
+                let transcript = session_claude(&self.ctx.paths, &id).map(|c| c.str_of("transcript").to_string()).unwrap_or_default();
+                self.send(&agent::skills_json(&id, Path::new(&transcript), &home))
+            }
             // The auto-off time: `time add SECS` (from now if there is none), `time none`.
             "time" => match (words.next(), words.next().and_then(|v| v.parse::<u64>().ok())) {
                 (Some("add"), Some(secs)) if (60..=MAX_TIME_ADD).contains(&secs) => self.set_time(Some(secs)),

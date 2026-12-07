@@ -129,6 +129,12 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   box, quick replies, Stop and the mode chip are docked under it. New steps appear within a second; *Load
   earlier* reads further back (the tab starts with the last 1 MB of the conversation). After `/clear` it follows
   the new conversation.
+- **`/` in the Agent tab** (or typing `/` first in the reply box) opens the slash-command picker: Claude
+  Code's useful built-ins (`/compact`, `/clear`, `/init`, `/context`, `/usage`, `/model`, `/resume`, `/rewind`,
+  `/status`, `/export`, `/permissions`) and the skills this Claude offers (read from the list Claude Code records
+  at the start of each conversation, names as you'd type them, e.g. `plugin-dev:create-plugin`), searchable.
+  Skills and `/compact` go into the reply box so you can add instructions; `/clear` asks first; commands that
+  open a dialog in Claude Code (`/model`, `/context`…) are sent and the Terminal tab opens to answer it.
 - **Agent | Terminal** tabs switch between the two. On a phone the terminal is attached only while its tab is
   shown, so reading the Agent tab never shrinks the Mac window. On a wide screen (iPad, a computer's browser,
   900 px and more) both are shown side by side.
@@ -199,17 +205,18 @@ Binary: ~1.4 MB (the web page and xterm.js are built in). `rt hook` takes a few 
 ## Development
 
 - `RT_WEB_DIR=$PWD/web rt remote serve --port 7690` serves the page from disk (edit and reload, no rebuild).
-- `cargo test` runs 56 tests (≈40 s; sessions use `/bin/dash`, see below): 31 unit tests (SHA-1/base64/WebSocket framing, JSON, host names, pairing
+- `cargo test` runs 58 tests (≈40 s; sessions use `/bin/dash`, see below): 31 unit tests (SHA-1/base64/WebSocket framing, JSON, host names, pairing
   codes, QR, hook summaries, choice-menu detection, settings install/uninstall, and the transcript reader on
   real recorded transcripts in `tests/fixtures/`), 11 end-to-end tests of the local
   core (real PTYs, resize, idle/busy window close, snapshots, lagging client, `rt ls | head` ends quietly, Claude
   Code's session markers not inherited), 5 of the Claude support (hook
-  events → states, screen double-check, `rt hook` silent and harmless, `rt claude install/uninstall`), and 9 of
+  events → states, screen double-check, `rt hook` silent and harmless, `rt claude install/uninstall`), and 11 of
   remote access (on/off and port closed, the page and its headers, DNS rebinding refused, origin check, pairing
   incl. lockout, a phone-like client attaching, typing, resizing, background, `forget`, a session started from
   the phone, auto-off, changing the time limit from the phone and the Mac, Claude states pushed to the page,
   answering and talking to Claude from the page, the Agent tab following a transcript: pushes, step details,
-  `/clear`, past conversations, paths outside Claude's folder refused).
+  `/clear`, past conversations, load earlier, paths outside Claude's folder refused, the skills for the
+  slash-command picker).
 - `RT_TRANSCRIPT=~/.claude/projects/<folder>/<id>.jsonl cargo test --release -- --ignored --nocapture real_transcript`
   reads a real transcript and prints how it went (speed, item kinds).
 - The tests run sessions with `/bin/dash`, not `/bin/sh` (bash 3.2 on macOS): bash crashed about once in 30 full

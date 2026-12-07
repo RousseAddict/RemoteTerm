@@ -573,6 +573,31 @@ fn the_agent_tab_loads_earlier_parts_on_demand() {
 }
 
 #[test]
+fn the_slash_command_picker_gets_the_sessions_skills() {
+    let env = TestEnv::new("remote-skills");
+    let mut mac = Conn::attach(&env, env.req(true, "", 24, 80));
+    mac.send("echo ready-$((1+1)); sleep 60\n");
+    mac.wait_for("ready-2");
+    // Claude Code records the skills it offers at the start of each conversation.
+    let listing = r#"{"parentUuid":null,"isSidechain":false,"type":"attachment","attachment":{"type":"skill_listing","content":"- gstack: Fast headless browser for QA testing\n- plugin-dev:create-plugin: Guided end-to-end plugin creation\n- not a name: ignored\n- loop","names":["gstack","plugin-dev:create-plugin","loop"],"skillCount":3,"isInitial":true}}"#;
+    let older = put_transcript(&env, &format!("{FIRST_ID}.jsonl"), &format!("{listing}\n{RECORDED}"));
+    // Claude has started a new conversation but not written it yet (no prompt so far).
+    let not_yet = older.with_file_name(format!("{SECOND_ID}.jsonl"));
+    claude_started(&env, &not_yet, "startup");
+    let remote = Remote::on(&env, &[]);
+    let (mut ws, _) = remote.pair("Phone");
+    ws.text("commands 1");
+    let cmds = ws.expect("commands");
+    assert!(cmds.contains(r#"["gstack","Fast headless browser for QA testing"]"#), "{cmds}");
+    assert!(cmds.contains(r#"["plugin-dev:create-plugin","Guided end-to-end plugin creation"]"#) && cmds.contains(r#"["loop",""]"#), "{cmds}");
+    assert!(!cmds.contains("not a name"), "{cmds}");
+    // No Claude in the session: no skills, no error.
+    ws.text("commands 9");
+    assert!(ws.expect("commands").contains(r#""skills":[]"#));
+    mac.send("\x03");
+}
+
+#[test]
 fn the_page_is_told_when_claude_needs_you() {
     let env = TestEnv::new("remote-claude");
     let mut mac = Conn::attach(&env, env.req(true, "", 24, 80));

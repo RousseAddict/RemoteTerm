@@ -247,6 +247,58 @@ pub fn past_path(current: &Path, name: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// The skills Claude Code offers in a session, as the page's `commands` message:
+/// `{"t":"commands","id":…,"skills":[[name, description], …]}`. Claude Code records the list it
+/// shows the model (`skill_listing`, names as typed after `/`, e.g. `plugin-dev:create-plugin`)
+/// at the start of each conversation. Before the first prompt there is no transcript yet, so the
+/// newest other conversation of the project is used.
+pub fn skills_json(session: &str, transcript: &Path, home: &str) -> String {
+    let root = claude_dir(home).join("projects").canonicalize().ok();
+    let dir = transcript.parent().and_then(|d| d.canonicalize().ok()).filter(|d| root.as_ref().is_some_and(|r| d.starts_with(r) && d != r));
+    let mut skills = Vec::new();
+    if let Some(dir) = dir {
+        let mut candidates: Vec<(u64, PathBuf)> = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(conversation_name))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs(), e.path())))
+            .collect();
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+        let current = transcript.file_name().map(|n| dir.join(n));
+        let ordered = current.iter().cloned().chain(candidates.into_iter().map(|c| c.1).filter(|p| Some(p) != current.as_ref()));
+        for path in ordered.take(6) {
+            if let Some(found) = skill_listing(&path) {
+                skills = found;
+                break;
+            }
+        }
+    }
+    let list: Vec<String> = skills.iter().map(|(n, d)| format!("[{},{}]", json::quote(n), json::quote(d))).collect();
+    format!(r#"{{"t":"commands","id":{},"skills":[{}]}}"#, json::quote(session), list.join(","))
+}
+
+/// The skills of a conversation's `skill_listing` record (near its start), as (name, description).
+fn skill_listing(path: &Path) -> Option<Vec<(String, String)>> {
+    const HEAD: u64 = 2 << 20;
+    let f = File::open(path).ok()?;
+    let line = BufReader::new(f.take(HEAD))
+        .lines()
+        .map_while(Result::ok)
+        .find(|l| l.len() < transcript::LINE_MAX && l.contains("\"type\":\"skill_listing\""))?;
+    let r = json::parse(&line).ok()?;
+    let content = r.get("attachment")?.str_of("content").to_string();
+    let valid = |n: &str| !n.is_empty() && n.len() <= 80 && n.chars().all(|c| c.is_ascii_alphanumeric() || ":_.-".contains(c));
+    let skills: Vec<(String, String)> = content
+        .lines()
+        .filter_map(|l| l.strip_prefix("- "))
+        .filter_map(|l| l.split_once(": ").or(Some((l, ""))))
+        .filter(|(n, _)| valid(n))
+        .map(|(n, d)| (n.to_string(), crate::claude::snippet(d, 160)))
+        .collect();
+    (!skills.is_empty()).then_some(skills)
+}
+
 /// Claude Code's title for a conversation (its last `ai-title`, near the end of the file), or
 /// its first prompt.
 fn conversation_title(path: &Path) -> String {

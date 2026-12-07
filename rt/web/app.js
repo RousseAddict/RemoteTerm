@@ -18,8 +18,15 @@ const state = {
   ready: false,
   token: store.get('rt.token'),
   pairCode: null,
-  session: null,       // id of the session shown
-  want: null,          // id to (re)attach after connecting
+  session: null,       // id of the session whose terminal is attached
+  open: null,          // session shown in the session view (id, or 'new' while it starts)
+  tab: 'agent',        // on a phone: 'agent' or 'term' (a wide screen shows both)
+  attaching: false,    // an attach request is on its way
+  layoutKey: '',       // what the session view last showed (to redo it only when it changes)
+  agent: null,         // Agent tab: { id, file, title, version, past, more, items: Map n -> item }
+  agentAsked: null,    // session whose conversation was asked for
+  agentError: '',      // why the conversation can't be shown
+  agentErrorSince: 0,  // Claude's state time when that was said (asked again once it changes)
   lastSent: '',        // last "rows cols" sent
   retry: 0,
   retryTimer: null,
@@ -183,6 +190,7 @@ function connect() {
     state.ws = null;
     state.ready = false;
     state.session = null;
+    state.attaching = false;
     setConn('down');
     renderTimer();
     if (document.hidden) return; // reconnect when visible again
@@ -223,7 +231,9 @@ function onMessage(m) {
       state.skew = m.now ? m.now - Date.now() / 1000 : 0;
       state.prevStates = null; // no alerts for what happened while disconnected
       setConn('up');
-      if (state.want !== null) attach(state.want); else show('list');
+      if (state.agent) state.agent.stale = true; // the server forgot our view: ask again
+      state.agentAsked = null;
+      if (state.open !== null && state.open !== 'new') show('session'); else { state.open = null; show('list'); }
       break;
     case 'denied':
       if (state.token && !state.ready) {
@@ -240,7 +250,7 @@ function onMessage(m) {
       if ('until' in m) state.until = m.until;
       renderTimer();
       notifyChanges();
-      if (state.view === 'term' && state.session !== null) setTitle({ id: state.session });
+      if (state.view === 'session') sessionChanged();
       renderList();
       renderPeek();
       updateApproval();
@@ -250,8 +260,8 @@ function onMessage(m) {
       toast(`Answered: ${m.label}`);
       break;
     case 'said':
-      if (state.sent && String(state.sent.id) === String(m.id)) state.sent.at = m.at;
-      renderReceipt(findSession(m.id));
+      if (state.sent && state.sent.id === String(m.id)) state.sent.at = m.at;
+      renderReceipt();
       break;
     case 'stopped':
       toast('Stop sent (Esc)');
@@ -266,7 +276,8 @@ function onMessage(m) {
       break;
     case 'attached':
       state.session = m.id;
-      state.want = m.id;
+      state.attaching = false;
+      if (state.open === 'new') state.open = m.id;
       state.lastSent = '';
       term.reset();
       setTitle(m);
@@ -289,24 +300,104 @@ function onMessage(m) {
       break;
     case 'error':
       toast(m.msg || 'Error');
-      if (state.view === 'term' && state.session === null) leaveSession();
+      if (state.attaching) { state.attaching = false; leaveSession(); } // the terminal couldn't be attached
       break;
+    case 'agent': onAgent(m); break;
+    case 'agent_items': onAgentItems(m); break;
+    case 'agent_error': onAgentError(m); break;
+    case 'step': onStep(m); break;
   }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Views
 
+// The session view has two panes: Agent (Claude's conversation) and Terminal. A phone shows one
+// at a time (tabs), a wide screen both. The terminal is attached only while it's visible, so
+// reading the Agent tab never shrinks the Mac window (smallest screen wins).
+const wideScreen = matchMedia('(min-width: 900px)');
+function sessionLayout() {
+  const id = state.open;
+  const s = id === null || id === 'new' ? null : findSession(id);
+  const agent = !!(s && s.claude) || (!!state.agent && String(state.agent.id) === String(id));
+  const split = agent && wideScreen.matches;
+  const termShown = !agent || split || state.tab === 'term';
+  return { agent, split, termShown, agentShown: agent && (split || state.tab === 'agent') };
+}
+const termVisible = () => state.view === 'session' && !$('view-term').hidden;
+
+function openSession(id, tab) {
+  closePeek();
+  if (state.banner && String(state.banner.id) === String(id)) hideBanner(); // you're looking at it now
+  if (state.open !== null && String(state.open) !== String(id)) leaveSession(true);
+  state.open = id;
+  const s = findSession(id);
+  state.tab = tab || (s && s.claude ? 'agent' : 'term');
+  show('session');
+}
+
+// Attach the terminal or detach it, and ask for the conversation, to match what is shown.
+function syncSession() {
+  const L = sessionLayout();
+  const id = state.open;
+  if (L.termShown) {
+    if (!state.attaching && (state.session === null || String(state.session) !== String(id))) attachTerm(id);
+  } else if (state.session !== null) {
+    send('detach');
+    state.session = null;
+    setCtrl(false);
+  }
+  const a = state.agent;
+  const s = findSession(id);
+  const since = s && s.claude ? s.claude.since : 0;
+  // Not available yet (Claude writes its transcript at the first prompt): ask again when
+  // Claude's state changes.
+  const retry = !state.agentError || state.agentErrorSince !== since;
+  if (L.agentShown && (!a || a.stale || String(a.id) !== String(id)) && state.agentAsked !== String(id) && retry) {
+    state.agentAsked = String(id);
+    state.agentError = '';
+    send(`agent ${id}`);
+  }
+}
+
+// A new session list while the session view is open.
+function sessionChanged() {
+  if (state.open !== 'new' && !findSession(state.open)) {
+    toast('The session ended');
+    leaveSession();
+    return;
+  }
+  setTitle({ id: state.open });
+  const L = sessionLayout();
+  if (JSON.stringify(L) !== state.layoutKey) show('session');
+  else {
+    if (state.agentError) syncSession();
+    renderAgentLive();
+  }
+}
+
 function show(view) {
   state.view = view;
-  for (const v of ['pair', 'list', 'term', 'off']) $(`view-${v}`).hidden = v !== view;
-  const inTerm = view === 'term';
-  $('keys').hidden = !inTerm;
-  $('compose').hidden = !inTerm || !$('compose-btn').classList.contains('on');
-  $('back').hidden = !inTerm;
-  if (!inTerm) {
+  const inSession = view === 'session';
+  const L = inSession ? sessionLayout() : { agent: false, split: false, termShown: false, agentShown: false };
+  state.layoutKey = inSession ? JSON.stringify(L) : '';
+  for (const v of ['pair', 'list', 'off']) $(`view-${v}`).hidden = v !== view;
+  $('view-term').hidden = !L.termShown;
+  $('view-agent').hidden = !L.agentShown;
+  $('app').classList.toggle('split', L.split);
+  $('tabs').hidden = !(L.agent && !L.split);
+  for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('on', b.dataset.tab === (L.termShown ? 'term' : 'agent'));
+  $('keys').hidden = !L.termShown;
+  $('compose').hidden = !L.termShown || !$('compose-btn').classList.contains('on');
+  $('back').hidden = !inSession;
+  if (!inSession) {
     setTitle(null);
     term.blur();
+  } else {
+    setTitle({ id: state.open });
+    syncSession();
+    renderAgent();
+    scheduleFit();
   }
   // The server pushes the session list whenever it changes; ask once to be sure it's fresh.
   if (view === 'list') { renderList(); if (state.ready) send('list'); }
@@ -453,8 +544,9 @@ function renderList() {
       b.appendChild(el('div', 'a-line', statusLine(s)));
       const mode = modeName(c);
       if (mode && mode !== 'manual mode') b.appendChild(el('div', 'a-meta', mode));
-      b.addEventListener('click', () => openPeek(s.id));
-      onLongPress(b, () => attach(s.id));
+      // Needs you: the sheet answers fastest. Otherwise its conversation (long press: terminal).
+      b.addEventListener('click', () => (c.state === 'needs' ? openPeek(s.id) : openSession(s.id, 'agent')));
+      onLongPress(b, () => openSession(s.id, 'term'));
     } else {
       if (!terminalsHeader) {
         terminalsHeader = true;
@@ -474,7 +566,7 @@ function renderList() {
       const metaEl = el('div', 'meta', meta.join(' · ') + ' · ');
       metaEl.appendChild(timeSpan(s.created, 'started '));
       b.appendChild(metaEl);
-      b.addEventListener('click', () => attach(s.id));
+      b.addEventListener('click', () => openSession(s.id, 'term'));
     }
     li.appendChild(b);
     ul.appendChild(li);
@@ -517,6 +609,7 @@ function renderMenu(box, s) {
       resetDirect();
       renderPeek();
       updateApproval();
+      renderAgentLive();
     });
     box.appendChild(btn);
   }
@@ -524,7 +617,8 @@ function renderMenu(box, s) {
 }
 
 function updateApproval() {
-  const s = state.view === 'term' ? findSession(state.session) : null;
+  // On a wide screen the Agent pane shows the request: no second copy under the terminal.
+  const s = termVisible() && !$('app').classList.contains('split') ? findSession(state.session) : null;
   const c = s && s.claude;
   const box = $('approve-options');
   const shown = !!s && renderMenu(box, s);
@@ -538,6 +632,7 @@ function updateApproval() {
 // --- Peek sheet: answer and talk to an agent without opening its terminal
 
 function openPeek(id) {
+  if (state.banner && String(state.banner.id) === String(id)) hideBanner();
   state.peek = String(id);
   state.sent = null;
   $('peek-text').value = '';
@@ -644,17 +739,21 @@ function renderPeek() {
   renderMenu($('peek-menu'), s);
   $('peek-stop').hidden = !(c.state === 'working' || c.state === 'needs');
   $('peek-mode').textContent = modeName(c) || 'mode';
-  renderReceipt(s);
+  renderReceipt();
 }
 
+// Quick replies, in the peek sheet and the Agent tab (`target()` gives the session).
 function renderQuick() {
-  const box = $('peek-quick');
+  renderQuickInto($('peek-quick'), $('peek-text'), () => state.peek);
+  renderQuickInto($('agent-quick'), $('agent-text'), () => state.open);
+}
+function renderQuickInto(box, textarea, target) {
   box.textContent = '';
   let custom = [];
   try { custom = JSON.parse(store.get('rt.quick') || '[]'); } catch { custom = []; }
   for (const text of [...QUICK, ...custom]) {
     const chip = el('button', 'chip', text);
-    chip.addEventListener('click', () => say(text));
+    chip.addEventListener('click', () => sayTo(target(), text));
     if (custom.includes(text)) onLongPress(chip, () => {
       if (!confirm(`Remove the quick reply “${text}”?`)) return;
       store.set('rt.quick', JSON.stringify(custom.filter((t) => t !== text)));
@@ -665,7 +764,7 @@ function renderQuick() {
   const add = el('button', 'chip add', '＋');
   add.setAttribute('aria-label', 'Save the text as a quick reply');
   add.addEventListener('click', () => {
-    const text = $('peek-text').value.trim();
+    const text = textarea.value.trim();
     if (!text) return toast('Type a reply first, then ＋ saves it');
     if (!custom.includes(text)) store.set('rt.quick', JSON.stringify([...custom, text]));
     renderQuick();
@@ -673,35 +772,43 @@ function renderQuick() {
   box.appendChild(add);
 }
 
-function say(text) {
-  if (!state.peek || !text.trim()) return;
-  const s = findSession(state.peek);
-  state.sent = { id: state.peek, at: 0, busy: !!(s && s.claude && s.claude.state === 'working') };
-  send(`say ${state.peek} ${text}`);
-  renderReceipt(s);
+// Type a message into Claude's session as the user (the server pastes it, then presses Enter).
+function sayTo(id, text) {
+  if (id === null || id === undefined || !text.trim()) return;
+  const s = findSession(id);
+  state.sent = { id: String(id), at: 0, busy: !!(s && s.claude && s.claude.state === 'working') };
+  send(`say ${id} ${text}`);
+  renderReceipt();
 }
 
-function renderReceipt(s) {
-  const r = $('peek-receipt');
-  const sent = state.sent;
-  if (!sent || !s || String(sent.id) !== String(s.id)) { r.textContent = ''; return; }
-  const c = s.claude || {};
-  if (sent.at && c.turn >= sent.at) r.textContent = '✓ Claude received it';
-  else if (sent.at) r.textContent = sent.busy ? 'Sent · Claude will read it after the current step' : 'Sent · waiting for Claude…';
-  else r.textContent = 'Sending…';
+// "Sending… / Sent · … / ✓ Claude received it", in the peek sheet and the Agent tab.
+function renderReceipt() {
+  const targets = [['peek-receipt', state.peek], ['agent-receipt', state.view === 'session' ? state.open : null]];
+  for (const [box, id] of targets) {
+    const r = $(box);
+    const sent = state.sent;
+    const s = id === null ? null : findSession(id);
+    if (!sent || !s || sent.id !== String(s.id)) { r.textContent = ''; continue; }
+    const c = s.claude || {};
+    if (sent.at && c.turn >= sent.at) r.textContent = '✓ Claude received it';
+    else if (sent.at) r.textContent = sent.busy ? 'Sent · Claude will read it after the current step' : 'Sent · waiting for Claude…';
+    else r.textContent = 'Sending…';
+  }
+}
+
+function confirmMode(id) {
+  if (confirm("Switch Claude's permission mode (like Shift+Tab on the Mac)?")) send(`mode ${id}`);
 }
 
 $('peek-send').addEventListener('click', () => {
   const t = $('peek-text');
   if (!t.value.trim()) return;
-  say(t.value);
+  sayTo(state.peek, t.value);
   t.value = '';
 });
 $('peek-stop').addEventListener('click', () => { if (state.peek) send(`stop ${state.peek}`); });
-$('peek-mode').addEventListener('click', () => {
-  if (state.peek && confirm("Switch Claude's permission mode (like Shift+Tab on the Mac)?")) send(`mode ${state.peek}`);
-});
-$('peek-open').addEventListener('click', () => { const id = state.peek; closePeek(); attach(Number(id)); });
+$('peek-mode').addEventListener('click', () => { if (state.peek) confirmMode(state.peek); });
+$('peek-open').addEventListener('click', () => { const id = state.peek; closePeek(); openSession(Number(id), 'agent'); });
 $('peek-close').addEventListener('click', closePeek);
 $('peek-backdrop').addEventListener('click', closePeek);
 renderQuick();
@@ -719,7 +826,7 @@ function notifyChanges() {
     const c = s.claude;
     const now = c ? c.state : '';
     if (now === was || document.hidden) continue;
-    const watching = (state.view === 'term' && state.session === s.id) || String(state.peek) === String(s.id);
+    const watching = (state.view === 'session' && String(state.open) === String(s.id)) || String(state.peek) === String(s.id);
     if (watching || macActive()) continue;
     if (now === 'needs' || now === 'error') {
       beep('needs');
@@ -820,21 +927,28 @@ function beep(kind) {
   }
 }
 
-function attach(id) {
-  show('term');
-  state.want = id === 'new' ? null : id; // never re-create a session on reconnect
+// Attach the terminal of session `id` ('new' starts one). The size is measured once the
+// terminal pane is laid out.
+function attachTerm(id) {
+  state.attaching = true;
   requestAnimationFrame(() => {
     const m = measure() || { rows: 24, cols: 80 };
     send(id === 'new' ? `new ${m.rows} ${m.cols}` : `attach ${id} ${m.rows} ${m.cols}`);
   });
 }
 
-function leaveSession() {
+// Close the session view (`stay`: another session is about to open).
+function leaveSession(stay) {
   if (state.session !== null) send('detach');
+  if (state.agent || state.agentAsked) send('agent_close');
   state.session = null;
-  state.want = null;
+  state.open = null;
+  state.attaching = false;
+  state.agent = null;
+  state.agentAsked = null;
+  closeStep();
   setCtrl(false);
-  show(state.ready ? 'list' : 'off');
+  if (!stay) show(state.ready ? 'list' : 'off');
 }
 
 function pairMessage(text, bad) {
@@ -1019,8 +1133,13 @@ $('menu-forget').addEventListener('click', () => {
   location.reload();
 });
 
-$('back').addEventListener('click', leaveSession);
-$('new').addEventListener('click', () => attach('new'));
+$('back').addEventListener('click', () => leaveSession());
+$('new').addEventListener('click', () => openSession('new', 'term'));
+for (const b of document.querySelectorAll('#tabs button')) {
+  b.addEventListener('click', () => { state.tab = b.dataset.tab; show('session'); });
+}
+const onWide = () => { if (state.view === 'session') show('session'); };
+if (wideScreen.addEventListener) wideScreen.addEventListener('change', onWide); else wideScreen.addListener(onWide);
 $('retry').addEventListener('click', () => { state.retry = 0; connect(); });
 $('pair-form').addEventListener('submit', (e) => {
   e.preventDefault();

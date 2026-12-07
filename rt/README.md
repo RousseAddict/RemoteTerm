@@ -72,8 +72,8 @@ From then on, just open the address (bookmark it, or *Share > Add to Home Screen
 | `rt remote` | Status: on/off, address, connected devices, auto-off time |
 
 **On the page**
-- The list shows every session with what it's running (e.g. `claude`) and its folder. Tap one to attach,
-  or **New session** to start a shell in your home folder.
+- The list shows every session with what it's running (e.g. `claude`) and its folder. Tap one to attach
+  (a Claude session opens on its **Agent** tab, see below), or **New session** to start a shell in your home folder.
 - **Key bar**: `Esc`, `⏎`, arrows, `1` `2` `3` (Claude Code menus), `⇧Tab` (Claude's mode), `^C`, `Tab`,
   sticky `Ctrl`, `/`, `|`, `~`, `-`, `^D`, `^R`, `PgUp`/`PgDn`. Scroll the bar sideways for more.
 - **Keyboard** button: opens the iPhone keyboard for direct typing, dictation included (rt sends only the
@@ -118,7 +118,20 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   file and a mini diff, the question or the plan), Claude's own options as buttons (`1 · Yes`, `2 · Yes, and…`,
   `3 · No`, `Esc`), a reply box with quick replies (your own too: type, then ＋), **Stop** (Esc) and the
   permission mode (tap to cycle, like Shift+Tab). "✓ Claude received it" confirms a message arrived.
-  Long-press an agent (or *Open terminal*) for the full terminal, which has the same answer bar.
+  *Open ›* goes to its Agent tab; long-press an agent for the full terminal, which has the same answer bar.
+- **Tap an agent that isn't waiting → its Agent tab**: Claude's conversation, read from its transcript
+  (`~/.claude/projects/…/<session>.jsonl`): your prompts, Claude's replies (light formatting: headings, lists,
+  code), one row per step (`Edit calc.py +1 −1 ✓`, `Bash npm test ✓`, runs of reads folded into "Read 3 files",
+  ⊘ for a step you refused or stopped, the answer to a question, a sub-agent's result), slash commands, turn
+  lengths and Claude Code's own recap when you come back. **Tap a step** for its details: the command and its
+  output, the edit's diff, the question and its answer (fetched on tap, capped, never stored on the phone).
+  What Claude is doing right now and the question it waits on (with its options) sit at the bottom; the reply
+  box, quick replies, Stop and the mode chip are docked under it. New steps appear within a second; *Load
+  earlier* reads further back (the tab starts with the last 1 MB of the conversation). After `/clear` it follows
+  the new conversation.
+- **Agent | Terminal** tabs switch between the two. On a phone the terminal is attached only while its tab is
+  shown, so reading the Agent tab never shrinks the Mac window. On a wide screen (iPad, a computer's browser,
+  900 px and more) both are shown side by side.
 - Answers are guarded: the server reads Claude's menu from the screen and types your choice only if that same
   menu is still showing (a late tap never answers a newer question). Commands that delete or overwrite (`rm -rf`,
   force-push, `curl | sh`…) need a second tap.
@@ -132,7 +145,9 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   it does nothing, so Claude behaves exactly as before. It sends rt a summary (tool + file/command, prompt and
   reply snippets) and, **only while Claude waits for you**, the full pending request (the command, or the edit's
   text, long strings capped) so you can see what you approve. Never tool output. Nothing leaves the Mac except
-  to your paired devices, and the request is dropped as soon as it's answered.
+  to your paired devices, and the request is dropped as soon as it's answered. The Agent tab reads the
+  transcript in the remote server process (never the daemon), only files under `~/.claude/projects` (or
+  `$CLAUDE_CONFIG_DIR`); step outputs and file text reach your paired devices only when you tap a step.
 - Hooks don't report everything (answering **No** with Esc, an interrupted turn, Claude killed): a few seconds
   after the last event rt double-checks Claude's screen (its choice menu `❯ 1.`, its "esc to interrupt" status)
   and corrects the state.

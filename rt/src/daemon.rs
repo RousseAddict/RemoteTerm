@@ -189,6 +189,10 @@ fn on_hook(sess: &Session, ev: &proto::HookEvent) {
             c.set("working");
             c.activity = ev.activity.clone();
         }
+        // Claude Code 2.1.322 also sends a permission request for its own question and plan
+        // dialogs: they stay a question and a plan.
+        "PermissionRequest" if ev.tool == "AskUserQuestion" => waiting(c, "question"),
+        "PermissionRequest" if ev.tool == "ExitPlanMode" => waiting(c, "plan"),
         "PermissionRequest" => waiting(c, "permission"),
         "Notification" if ev.kind == "permission_prompt" && c.state != "needs" => {
             c.set("needs");

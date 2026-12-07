@@ -492,7 +492,8 @@ fn the_agent_tab_follows_claudes_transcript() {
     let remote = Remote::on(&env, &[]);
     let (mut ws, _) = remote.pair("Phone");
 
-    assert!(ws.expect_error("agent 1").contains("Claude isn't running"), "no Claude yet");
+    ws.text("agent 1");
+    assert!(ws.expect("agent_error").contains("Claude isn't running"), "no Claude yet");
     claude_started(&env, &first, "startup");
     ws.text("agent 1");
     let open = ws.expect("agent");
@@ -541,8 +542,33 @@ fn the_agent_tab_follows_claudes_transcript() {
     let outside = env.home.join("secret.jsonl");
     fs::write(&outside, RECORDED).unwrap();
     claude_started(&env, &outside, "resume");
-    assert!(ws.expect_error("agent 1").contains("No conversation to show"));
+    ws.text("agent 1");
+    assert!(ws.expect("agent_error").contains("No conversation to show"));
     ws.text("agent_close");
+    mac.send("\x03");
+}
+
+#[test]
+fn the_agent_tab_loads_earlier_parts_on_demand() {
+    let env = TestEnv::new("remote-agent-more");
+    let mut mac = Conn::attach(&env, env.req(true, "", 24, 80));
+    mac.send("echo ready-$((1+1)); sleep 60\n");
+    mac.wait_for("ready-2");
+    // The first prompt, then 1.5 MB of records the timeline skips, then the rest.
+    let lines: Vec<&str> = RECORDED.lines().collect();
+    let split = lines.iter().position(|l| l.contains("Create a file CHANGELOG")).unwrap();
+    let filler = format!("{{\"type\":\"api-request-blob\",\"data\":\"{}\"}}\n", "x".repeat(1000)).repeat(1500);
+    let text = lines[..split].join("\n") + "\n" + &filler + &lines[split..].join("\n") + "\n";
+    let path = put_transcript(&env, &format!("{FIRST_ID}.jsonl"), &text);
+    claude_started(&env, &path, "startup");
+    let remote = Remote::on(&env, &[]);
+    let (mut ws, _) = remote.pair("Phone");
+    ws.text("agent 1");
+    let open = ws.expect("agent");
+    assert!(open.contains(r#""more":true"#) && open.contains("Create a file CHANGELOG") && !open.contains("Read calc.py"), "only the end at first");
+    ws.text("agent_more");
+    let more = ws.expect("agent");
+    assert!(more.contains(r#""more":false"#) && more.contains("Read calc.py") && more.contains("Create a file CHANGELOG"), "then all of it");
     mac.send("\x03");
 }
 

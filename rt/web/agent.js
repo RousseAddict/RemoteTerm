@@ -1,0 +1,445 @@
+// rt remote page, Agent tab: a Claude session's conversation as a timeline, with the details of
+// each step on tap, Claude's pending question inline, and a composer.
+// The server reads Claude Code's transcript and sends normalised items (rt/src/transcript.rs):
+//   you {text, queued} · claude {text} · tool {id, name, what, st, add, del, approved, note, end, ms}
+//   cmd {name, out} · note {text} · turn {ms} · recap {text} · error {text}
+// Messages: `agent` (everything), `agent_items` (new or changed items), `agent_error`, `step`.
+// Loaded after app.js, whose helpers it uses ($, el, send, state, findSession…).
+'use strict';
+
+// Runs of these are folded into one row ("Read 3 files").
+const FOLDED = { Read: ['file', 'files'], Grep: ['search', 'searches'], Glob: ['file search', 'file searches'], LS: ['folder', 'folders'] };
+const STATUS_MARK = { ok: '✓', error: '✗', stopped: '⊘', running: '' };
+const STATUS_WORD = { ok: 'done', error: 'failed', stopped: 'stopped or refused', running: 'running' };
+const openGroups = new Set(); // folded runs opened by the user (key: first item's n)
+let drawQueued = false;
+let stepFor = null;           // tool id whose details are shown
+
+// ---------------------------------------------------------------------------------------------
+// Messages
+
+function onAgent(m) {
+  if (String(m.id) !== String(state.open)) return; // an answer for a session we left
+  const old = state.agent;
+  const same = old && !old.stale && old.file === m.file && String(old.id) === String(m.id);
+  const scroller = $('agent-scroll');
+  const fromBottom = scroller.scrollHeight - scroller.scrollTop;
+  state.agent = { id: String(m.id), file: m.file, title: m.title, version: m.version, past: m.past, more: m.more, items: new Map() };
+  for (const it of m.items || []) state.agent.items.set(it.n, it);
+  state.agentAsked = null;
+  state.agentError = '';
+  if (!same) openGroups.clear();
+  if (state.view !== 'session') return;
+  if (JSON.stringify(sessionLayout()) !== state.layoutKey) show('session');
+  drawAgent(same ? { fromBottom } : { bottom: true });
+}
+
+function onAgentItems(m) {
+  const a = state.agent;
+  if (!a || a.id !== String(m.id) || a.file !== m.file) return;
+  a.title = m.title;
+  a.version = m.version;
+  for (const it of m.items || []) a.items.set(it.n, it);
+  renderAgent();
+  if (stepFor && (m.items || []).some((it) => it.id === stepFor)) send(`step ${stepFor}`); // its result came
+}
+
+function onAgentError(m) {
+  if (String(m.id) !== String(state.open)) return;
+  const s = findSession(m.id);
+  state.agentAsked = null;
+  state.agentError = m.msg || 'The conversation is not available.';
+  state.agentErrorSince = s && s.claude ? s.claude.since : 0;
+  renderAgent();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Timeline
+
+function renderAgent() {
+  if (drawQueued) return;
+  drawQueued = true;
+  requestAnimationFrame(() => { drawQueued = false; drawAgent(); });
+}
+
+// Redraw the timeline. Keeps the reader's place: follows the bottom when they're at the bottom,
+// otherwise stays put (or keeps the distance from the bottom when earlier items were loaded).
+function drawAgent(opts = {}) {
+  if ($('view-agent').hidden) return;
+  const a = state.agent && state.agent.id === String(state.open) ? state.agent : null;
+  const scroller = $('agent-scroll');
+  const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
+  const box = $('agent-items');
+  const before = Number(box.dataset.count || 0);
+  box.textContent = '';
+  $('agent-title').textContent = a ? a.title || 'Conversation' : '';
+  $('agent-more').hidden = !(a && a.more);
+  let count = 0;
+  if (!a) {
+    box.appendChild(el('p', 'agent-empty', state.agentError || 'Loading the conversation…'));
+  } else {
+    const items = [...a.items.values()].sort((x, y) => x.n - y.n);
+    count = items.length;
+    if (!items.length) box.appendChild(el('p', 'agent-empty', 'Nothing yet: send Claude a prompt below.'));
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (foldable(it)) {
+        let j = i;
+        while (j + 1 < items.length && foldable(items[j + 1])) j++;
+        if (j > i) {
+          box.appendChild(foldedRun(items.slice(i, j + 1)));
+          i = j;
+          continue;
+        }
+      }
+      box.appendChild(itemEl(it));
+    }
+  }
+  box.dataset.count = String(count);
+  renderAgentLive();
+  if (opts.bottom || (atBottom && !opts.fromBottom)) {
+    scroller.scrollTop = scroller.scrollHeight;
+    $('agent-new').hidden = true;
+  } else if (opts.fromBottom) {
+    scroller.scrollTop = scroller.scrollHeight - opts.fromBottom;
+  } else if (count > before) {
+    $('agent-new').hidden = false;
+  }
+}
+
+const foldable = (it) => it.k === 'tool' && FOLDED[it.name] && it.st === 'ok';
+
+function foldedRun(items) {
+  const key = items[0].n;
+  const wrap = el('div', 'fold');
+  const counts = new Map();
+  for (const it of items) counts.set(it.name, (counts.get(it.name) || 0) + 1);
+  const label = [...counts].map(([name, n]) => `${name} ${n} ${FOLDED[name][n > 1 ? 1 : 0]}`).join(' · ');
+  const open = openGroups.has(key);
+  const head = el('button', 'tool fold-head');
+  const line = el('div', 'tl');
+  line.appendChild(el('span', 'tn', `${open ? '▾' : '▸'} ${label}`));
+  line.appendChild(el('span', 'ts', '✓'));
+  head.appendChild(line);
+  head.addEventListener('click', () => {
+    if (open) openGroups.delete(key); else openGroups.add(key);
+    drawAgent({ fromBottom: $('agent-scroll').scrollHeight - $('agent-scroll').scrollTop });
+  });
+  wrap.appendChild(head);
+  if (open) for (const it of items) wrap.appendChild(toolRow(it, true));
+  return wrap;
+}
+
+function itemEl(it) {
+  switch (it.k) {
+    case 'you': {
+      const d = el('div', 'msg you');
+      d.appendChild(el('div', 'who', it.queued ? 'you · sent while Claude was busy' : 'you'));
+      d.appendChild(el('div', 'text', it.text));
+      return d;
+    }
+    case 'claude': {
+      const d = el('div', 'msg claude');
+      d.appendChild(markdown(it.text));
+      return d;
+    }
+    case 'tool': return toolRow(it, false);
+    case 'cmd': return el('div', 'cmd', it.out ? `${it.name} · ${it.out}` : it.name);
+    case 'note': return el('div', 'divider', it.text);
+    case 'turn': return el('div', 'divider turn', `turn ${duration(it.ms / 1000)}`);
+    case 'recap': {
+      const d = el('div', 'recap');
+      d.appendChild(el('div', 'who', 'Recap'));
+      d.appendChild(el('div', 'text', it.text));
+      return d;
+    }
+    case 'error': return el('div', 'msg error', it.text);
+    default: return el('div', 'divider', it.k);
+  }
+}
+
+function toolRow(it, inner) {
+  const b = el('button', `tool st-${it.st}${inner ? ' inner' : ''}`);
+  b.setAttribute('aria-label', `${it.name} ${it.what}, ${STATUS_WORD[it.st] || it.st}`);
+  const line = el('div', 'tl');
+  line.appendChild(el('span', 'tn', it.name));
+  line.appendChild(el('span', 'tw', it.what));
+  if (it.add || it.del) {
+    const c = el('span', 'tc');
+    if (it.add) c.appendChild(el('span', 'add', `+${it.add}`));
+    if (it.del) c.appendChild(el('span', 'del', ` −${it.del}`));
+    line.appendChild(c);
+  }
+  const took = stepTime(it);
+  if (took) line.appendChild(el('span', 'td', took));
+  line.appendChild(el('span', 'ts', STATUS_MARK[it.st] || ''));
+  b.appendChild(line);
+  const notes = [];
+  if (it.approved) notes.push('approved by you');
+  if (it.note) notes.push(it.note);
+  if (notes.length) b.appendChild(el('div', 'tnote', notes.join(' · ')));
+  b.addEventListener('click', () => openStep(it));
+  return b;
+}
+
+// Only sub-agents have a real duration in the transcript: for other steps the gap between call
+// and result also counts the time spent waiting for an approval (or for a parallel step).
+function stepTime(it) {
+  return it.ms ? duration(it.ms / 1000) : '';
+}
+
+function duration(secs) {
+  const s = Math.round(secs);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
+  return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`;
+}
+
+// Claude's replies: a little Markdown (paragraphs, headings, lists, code, bold, tables as text).
+// Built as DOM nodes, never as HTML, and links are shown as text (nothing navigates away).
+function markdown(text) {
+  const root = el('div', 'md');
+  const lines = text.split('\n');
+  let para = [];
+  const flush = () => {
+    if (!para.length) return;
+    const p = el('p');
+    inline(p, para.join('\n'));
+    root.appendChild(p);
+    para = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      flush();
+      const code = [];
+      while (i + 1 < lines.length && !/^\s*```/.test(lines[i + 1])) code.push(lines[++i]);
+      i++;
+      root.appendChild(el('pre', 'code', code.join('\n')));
+      continue;
+    }
+    if (!line.trim()) { flush(); continue; }
+    const h = line.match(/^#{1,4}\s+(.*)/);
+    if (h) {
+      flush();
+      const p = el('p', 'h');
+      inline(p, h[1]);
+      root.appendChild(p);
+      continue;
+    }
+    const li = line.match(/^(\s*)([-*•]|\d+[.)])\s+(.*)/);
+    if (li) {
+      flush();
+      const row = el('div', 'li');
+      row.style.marginLeft = `${Math.min(li[1].length, 8) * 6}px`;
+      row.appendChild(el('span', 'mk', /\d/.test(li[2]) ? li[2] : '•'));
+      const body = el('span');
+      inline(body, li[3]);
+      row.appendChild(body);
+      root.appendChild(row);
+      continue;
+    }
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      flush();
+      const rows = [line];
+      while (i + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[i + 1])) rows.push(lines[++i]);
+      root.appendChild(el('pre', 'table', rows.filter((r) => !/^\s*\|[\s:|-]+\|\s*$/.test(r)).join('\n')));
+      continue;
+    }
+    para.push(line);
+  }
+  flush();
+  return root;
+}
+
+function inline(parent, text) {
+  const re = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    if (m[1]) parent.appendChild(el('code', '', m[1].slice(1, -1)));
+    else if (m[2]) parent.appendChild(el('strong', '', m[2].slice(2, -2)));
+    else parent.appendChild(document.createTextNode(m[3]));
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live part (from the session state, not the transcript): what Claude does right now, and the
+// question it waits on, with Claude's own options. Also the composer's state.
+
+function renderAgentLive() {
+  if ($('view-agent').hidden) return;
+  const s = findSession(state.open);
+  const c = s && s.claude;
+  const a = state.agent;
+  const past = !!(a && a.past);
+  const live = $('agent-live');
+  const scroller = $('agent-scroll');
+  const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
+  const hadCard = !!live.querySelector('.live-card');
+  live.textContent = '';
+  if (c && !past) {
+    if (c.state === 'done') state.seen.add(doneKey(s));
+    if (c.state === 'working') {
+      const w = el('div', 'live-working');
+      w.appendChild(el('span', 'dot'));
+      w.appendChild(el('span', '', c.activity ? `Working · ${c.activity}` : 'Thinking…'));
+      w.appendChild(timeSpan(c.since, ''));
+      live.appendChild(w);
+      if (s.quiet && nowSec() - s.quiet >= QUIET_AFTER) live.appendChild(el('p', 'risk', `No output for ${ago(s.quiet)}: it may be stuck. Check the terminal.`));
+    } else if (c.state === 'needs') {
+      const card = el('div', 'live-card');
+      const body = el('div', 'live-body');
+      renderRequest(body, s);
+      card.appendChild(body);
+      const menu = el('div', 'answers');
+      if (!renderMenu(menu, s)) card.appendChild(el('p', 'muted', 'Answer in the Terminal tab (no choices read from the screen).'));
+      card.appendChild(menu);
+      live.appendChild(card);
+    } else if (c.state === 'error') {
+      live.appendChild(el('p', 'risk', `The turn failed: ${c.error || 'API error'}`));
+    }
+  }
+  // Follow the bottom, and always bring a new question into view.
+  if (atBottom || (!hadCard && live.querySelector('.live-card'))) {
+    scroller.scrollTop = scroller.scrollHeight;
+    $('agent-new').hidden = true;
+  }
+  const canTalk = !!c && !past;
+  $('agent-compose').hidden = !canTalk;
+  const ro = $('agent-readonly');
+  ro.hidden = canTalk;
+  ro.textContent = past ? 'A past conversation (read-only).' : 'Claude is not running in this session.';
+  if (canTalk) {
+    $('agent-stop').hidden = !(c.state === 'working' || c.state === 'needs');
+    $('agent-mode').textContent = modeName(c) || 'mode';
+    $('agent-text').placeholder = c.state === 'working' ? 'Reply… (Claude reads it after the current step)' : 'Reply to Claude… (dictation works)';
+    renderReceipt();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Step details
+
+function openStep(it) {
+  stepFor = it.id;
+  $('step-title').textContent = `${it.name} · ${STATUS_WORD[it.st] || it.st}`;
+  $('step-title').className = `st-${it.st}`;
+  const body = $('step-body');
+  body.textContent = '';
+  if (it.what) body.appendChild(el('p', 'what', it.what));
+  if (it.note) body.appendChild(el('p', it.st === 'error' ? 'risk' : 'muted', it.note));
+  body.appendChild(el('p', 'muted', 'Loading…'));
+  $('step').hidden = false;
+  send(`step ${it.id}`);
+}
+
+function closeStep() {
+  stepFor = null;
+  $('step').hidden = true;
+}
+
+function onStep(m) {
+  if (m.id !== stepFor || $('step').hidden) return;
+  const a = state.agent;
+  const it = a ? [...a.items.values()].find((x) => x.id === m.id) : null;
+  const input = m.input || {};
+  const body = $('step-body');
+  body.textContent = '';
+  const p = (text, cls) => body.appendChild(el('p', cls || '', text));
+  const pre = (text, cls) => body.appendChild(el('pre', cls || 'code', text));
+  const label = (text) => body.appendChild(el('div', 'label', text));
+  if (m.error) p(it && it.note ? it.note : 'This step failed.', 'risk');
+  else if (it && it.note) p(it.note, 'muted');
+  if (it && it.approved) p('You approved it.', 'muted');
+  switch (m.name) {
+    case 'Bash':
+      pre(input.command || '');
+      if (input.description) p(input.description, 'muted');
+      break;
+    case 'Edit':
+    case 'MultiEdit':
+    case 'Write':
+    case 'NotebookEdit':
+      p(it ? it.what : input.file_path || '', 'what');
+      if (m.patch) body.appendChild(patchBlock(m.patch));
+      else if (m.name === 'Write') pre((input.content || '').split('\n').slice(0, 60).join('\n'));
+      else if (m.name === 'Edit') body.appendChild(diffBlock(input.old_string, input.new_string));
+      else for (const e of (input.edits || []).slice(0, 5)) body.appendChild(diffBlock(e.old_string, e.new_string));
+      break;
+    case 'Read':
+      p(`${it ? it.what : input.file_path || ''}${input.offset ? ` from line ${input.offset}` : ''}`, 'what');
+      break;
+    case 'AskUserQuestion':
+      for (const q of input.questions || []) {
+        p(q.question || '', 'q');
+        for (const o of q.options || []) p(`• ${o.label || o}${o.description ? ' — ' + o.description : ''}`, 'opt');
+      }
+      break;
+    case 'Agent':
+    case 'Task':
+      p(input.description || '', 'what');
+      if (input.prompt) { label('Its instructions'); pre(input.prompt); }
+      break;
+    default:
+      if (Object.keys(input).length) { label('Input'); pre(JSON.stringify(input, null, 2)); }
+  }
+  if (m.image) p(`An image, ${m.image.w}×${m.image.h} (not shown here).`, 'muted');
+  if (m.out) { label(m.name === 'Bash' ? 'Output' : 'Result'); pre(m.out, 'out'); }
+  if (m.err) { label('Errors'); pre(m.err, 'out err'); }
+  if (!m.out && !m.err && !m.image && it && it.st === 'running') p('Still running: the result shows up here when it comes.', 'muted');
+  if (a && a.version) p(`From Claude Code ${a.version}'s transcript.`, 'foot');
+}
+
+function patchBlock(hunks) {
+  const pre = el('pre', 'diff');
+  for (const h of hunks) {
+    pre.appendChild(el('span', 'more', `@@ line ${h.new}\n`));
+    for (const line of h.lines) {
+      const mark = line[0];
+      pre.appendChild(el('span', mark === '+' ? 'add' : mark === '-' ? 'del' : 'ctx', `${mark === '-' ? '−' : mark || ' '} ${line.slice(1)}\n`));
+    }
+  }
+  return pre;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Controls
+
+$('agent-more').addEventListener('click', () => { send('agent_more'); $('agent-more').hidden = true; });
+$('agent-new').addEventListener('click', () => {
+  const s = $('agent-scroll');
+  s.scrollTop = s.scrollHeight;
+  $('agent-new').hidden = true;
+});
+$('agent-scroll').addEventListener('scroll', () => {
+  const s = $('agent-scroll');
+  if (s.scrollHeight - s.scrollTop - s.clientHeight < 60) $('agent-new').hidden = true;
+}, { passive: true });
+
+function agentSend() {
+  const t = $('agent-text');
+  if (!t.value.trim()) return;
+  sayTo(state.open, t.value);
+  t.value = '';
+  agentAutosize();
+  const s = $('agent-scroll');
+  s.scrollTop = s.scrollHeight;
+}
+function agentAutosize() {
+  const t = $('agent-text');
+  t.style.height = 'auto';
+  t.style.height = `${Math.min(t.scrollHeight, window.innerHeight * 0.3)}px`;
+}
+$('agent-send').addEventListener('click', agentSend);
+$('agent-text').addEventListener('input', agentAutosize);
+$('agent-text').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); agentSend(); }
+});
+$('agent-stop').addEventListener('click', () => { if (state.open !== null) send(`stop ${state.open}`); });
+$('agent-mode').addEventListener('click', () => { if (state.open !== null) confirmMode(state.open); });
+$('step-close').addEventListener('click', closeStep);
+$('step-backdrop').addEventListener('click', closeStep);

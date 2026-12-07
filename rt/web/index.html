@@ -24,6 +24,10 @@
   </header>
 
   <button id="banner" hidden><span id="banner-title"></span><span id="banner-text"></span></button>
+  <nav id="tabs" hidden aria-label="Session view">
+    <button data-tab="agent">Agent</button>
+    <button data-tab="term">Terminal</button>
+  </nav>
   <div id="timer" hidden role="status">
     <span id="timer-text"><b id="timer-left"></b><span id="timer-at"></span></span>
     <button class="timer-add">+1 h</button>
@@ -48,6 +52,31 @@
       <ul id="sessions" aria-label="Agents and terminals"></ul>
       <p id="empty" class="msg center" hidden>No sessions yet. Start one here, or open a Terminal window on the Mac.</p>
       <div class="actions"><button id="new" class="primary">New session</button></div>
+    </section>
+
+    <section id="view-agent" class="view" hidden aria-label="Claude's conversation">
+      <div id="agent-main">
+        <div id="agent-scroll">
+          <div id="agent-title"></div>
+          <button id="agent-more" class="ghost" hidden>Load earlier</button>
+          <div id="agent-items"></div>
+          <div id="agent-live" role="status"></div>
+        </div>
+        <button id="agent-new" hidden>↓ New</button>
+      </div>
+      <div id="agent-compose">
+        <div id="agent-quick" class="quick"></div>
+        <div id="agent-row">
+          <textarea id="agent-text" rows="1" placeholder="Reply to Claude… (dictation works)" aria-label="Message to Claude"></textarea>
+          <button id="agent-send" class="primary">Send</button>
+        </div>
+        <div id="agent-row2">
+          <button id="agent-stop" class="ghost">Stop</button>
+          <button id="agent-mode" class="ghost" aria-label="Permission mode">mode</button>
+          <span id="agent-receipt" role="status"></span>
+        </div>
+      </div>
+      <p id="agent-readonly" hidden></p>
     </section>
 
     <section id="view-term" class="view" hidden>
@@ -101,7 +130,18 @@
         </div>
         <div id="peek-receipt" role="status"></div>
       </div>
-      <button id="peek-open" class="link">Open terminal ›</button>
+      <button id="peek-open" class="link">Open ›</button>
+    </div>
+  </div>
+
+  <div id="step" hidden>
+    <div id="step-backdrop"></div>
+    <div id="step-sheet" role="dialog" aria-label="Step details">
+      <div id="step-head">
+        <span id="step-title"></span>
+        <button id="step-close" class="icon" aria-label="Close">✕</button>
+      </div>
+      <div id="step-body"></div>
     </div>
   </div>
 
@@ -123,5 +163,6 @@
 <script src="xterm.js"></script>
 <script src="addon-fit.js"></script>
 <script src="app.js"></script>
+<script src="agent.js"></script>
 </body>
 </html>

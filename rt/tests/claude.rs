@@ -131,6 +131,12 @@ fn a_turn_interrupted_without_hooks_settles_to_idle() {
     let c = claude_of(&env, "1");
     assert_eq!((c[0].as_str(), c[2].as_str()), ("needs", "AskUserQuestion: Which DB?"));
     assert_eq!(claude_json(&env, "1").unwrap().str_of("need"), "question");
+    // Claude Code then sends a permission request for that same dialog: still a question.
+    hook(&env, "1", r#"{"hook_event_name":"PermissionRequest","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which DB?"}]}}"#);
+    let full = claude_json(&env, "1").unwrap();
+    assert_eq!((full.str_of("need"), full.str_of("tool")), ("question", "AskUserQuestion"));
+    hook(&env, "1", r#"{"hook_event_name":"PermissionRequest","tool_name":"ExitPlanMode","tool_input":{"plan":"1. Do it"}}"#);
+    assert_eq!(claude_json(&env, "1").unwrap().str_of("need"), "plan");
     a.send("\x03");
     a.send("exit\n");
     a.out.wait_closed();

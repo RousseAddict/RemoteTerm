@@ -627,6 +627,7 @@ fn asset(path: &str) -> Option<(&'static str, Cow<'static, [u8]>)> {
     let (name, content_type, embedded): (&str, &str, &'static [u8]) = match path {
         "/" | "/index.html" => ("index.html", "text/html; charset=utf-8", include_bytes!("../web/index.html")),
         "/app.js" => ("app.js", JS, include_bytes!("../web/app.js")),
+        "/agent.js" => ("agent.js", JS, include_bytes!("../web/agent.js")),
         "/app.css" => ("app.css", CSS, include_bytes!("../web/app.css")),
         "/icon.svg" => ("icon.svg", "image/svg+xml", include_bytes!("../web/icon.svg")),
         "/manifest.webmanifest" => ("manifest.webmanifest", "application/manifest+json", include_bytes!("../web/manifest.webmanifest")),
@@ -921,11 +922,17 @@ impl Conn {
         Ok((path, c.str_of("cwd").to_string()))
     }
 
+    /// The Agent tab couldn't open a conversation (its own message type: the page shows it in
+    /// the tab rather than as a terminal error).
+    fn agent_error(&self, id: &str, msg: &str) -> io::Result<()> {
+        self.send(&format!(r#"{{"t":"agent_error","id":{},"msg":{}}}"#, json_str(id), json_str(msg)))
+    }
+
     fn agent_open(&mut self, id: &str) -> io::Result<()> {
         let home = std::env::var("HOME").unwrap_or_default();
         let (path, cwd) = match self.transcript_of(id) {
             Ok(v) => v,
-            Err(msg) => return self.send_error(&msg),
+            Err(msg) => return self.agent_error(id, &msg),
         };
         let mut view = lock(&self.view);
         match agent::View::open(id, path, &cwd, &home, false, agent::CHUNK) {
@@ -936,7 +943,7 @@ impl Conn {
             }
             Err(e) => {
                 *view = None;
-                self.send_error(&format!("Can't read the conversation: {e}"))
+                self.agent_error(id, &format!("Can't read the conversation: {e}"))
             }
         }
     }

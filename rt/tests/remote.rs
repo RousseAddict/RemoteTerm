@@ -697,13 +697,23 @@ fn claude_alerts_reach_the_pages_and_the_polling_app() {
     let (status, head, body) = http_get_with(port, &host, "/alerts", &auth);
     assert!(status.contains(" 200 ") && head.contains("Cache-Control: no-store"), "{head}");
     let body = String::from_utf8_lossy(&body).into_owned();
-    assert!(body.ends_with(r#""alerts":[]}"#), "{body}");
+    assert!(body.ends_with(r#""working":[],"alerts":[]}"#), "{body}");
     let next = num_field(&body, "next").expect("next");
-    // The app waits for the next alert while the page is connected too.
-    let poll = {
+    let poll = |next: u64| {
         let (host, auth) = (host.clone(), auth.clone());
         std::thread::spawn(move || http_get_with(port, &host, &format!("/alerts/{next}"), &auth))
     };
+    // Claude starting to work wakes the app's poll, without an alert (it keeps listening).
+    let waiting = poll(next);
+    let out = env.rt_with(&["hook"], r#"{"hook_event_name":"UserPromptSubmit","cwd":"/w/app","prompt":"build it"}"#, &[("RT_SESSION", "1")]);
+    assert!(out.status.success());
+    let (_, _, polled) = waiting.join().unwrap();
+    let polled = String::from_utf8_lossy(&polled).into_owned();
+    assert!(polled.contains(r#""working":["1@"#) && polled.ends_with(r#""alerts":[]}"#), "{polled}");
+    let next = num_field(&polled, "next").expect("next");
+    assert_eq!(next, num_field(&body, "next").unwrap() + 1, "{polled}");
+    // The app waits for the next alert while the page is connected too.
+    let poll = poll(next);
     let out = env.rt_with(
         &["hook"],
         r#"{"hook_event_name":"PermissionRequest","cwd":"/w/app","tool_name":"Bash","tool_input":{"command":"rm -rf build"}}"#,
@@ -717,7 +727,9 @@ fn claude_alerts_reach_the_pages_and_the_polling_app() {
     let (status, _, polled) = poll.join().unwrap();
     let polled = String::from_utf8_lossy(&polled);
     assert!(status.contains(" 200 ") && polled.contains(r#""kind":"needs""#), "{polled}");
-    assert_eq!(num_field(&polled, "next"), Some(next + 1), "{polled}");
+    // Waiting for the user is not working: the alert and the end of work come together.
+    assert!(polled.contains(r#""working":[]"#), "{polled}");
+    assert_eq!(num_field(&polled, "next"), Some(next + 2), "{polled}");
     ws.input("exit\r");
     ws.expect("exit");
 }

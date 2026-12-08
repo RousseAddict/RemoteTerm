@@ -6,7 +6,8 @@
 //!
 //! The remote server runs one `Watcher` over the daemon's session list and keeps the last alerts
 //! in a `Log`: pages get them pushed on their WebSocket, the iPhone app polls `GET /alerts/N`
-//! while it runs in the background.
+//! while it runs in the background, and only while Claude works in a session it hears about (the
+//! `Log` also holds those sessions, so the app can go to sleep as soon as there is nothing left).
 
 use crate::json::{self, Value};
 use std::collections::{HashMap, VecDeque};
@@ -95,6 +96,13 @@ impl Watcher {
         self.prev = Some(next);
         alerts
     }
+
+    /// The sessions Claude is working in, as of the last list ("id@created", sorted).
+    pub fn working(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.prev.iter().flatten().filter(|(_, s)| s.as_str() == "working").map(|((id, created), _)| format!("{id}@{created}")).collect();
+        keys.sort();
+        keys
+    }
 }
 
 /// The last folder of Claude's (or else the session's) working directory.
@@ -132,15 +140,17 @@ fn status_line(c: &Value) -> String {
     if line.chars().count() > BODY_MAX { line.chars().take(BODY_MAX - 1).collect::<String>() + "…" } else { line }
 }
 
-/// The last alerts, numbered.
+/// The last alerts and the sessions Claude is working in. Every change (a new alert, a session
+/// starting or stopping work) takes the next number, so a poller waits for "anything after N".
 pub struct Log {
     next: u64,
     items: VecDeque<Alert>,
+    working: Vec<String>,
 }
 
 impl Default for Log {
     fn default() -> Log {
-        Log { next: 1, items: VecDeque::new() }
+        Log { next: 1, items: VecDeque::new(), working: Vec::new() }
     }
 }
 
@@ -154,7 +164,21 @@ impl Log {
         }
     }
 
-    /// Id of the newest alert (0: none yet).
+    /// Records the sessions Claude is working in; true if they changed.
+    pub fn set_working(&mut self, keys: Vec<String>) -> bool {
+        if keys == self.working {
+            return false;
+        }
+        self.working = keys;
+        self.next += 1;
+        true
+    }
+
+    pub fn working(&self) -> &[String] {
+        &self.working
+    }
+
+    /// Number of the newest change (0: none yet).
     pub fn last_id(&self) -> u64 {
         self.next - 1
     }
@@ -187,7 +211,9 @@ mod tests {
         let mut w = Watcher::default();
         assert!(w.check(&list(0, &[(1, &claude("needs", 0, ""))]), NOW).is_empty(), "already true when watching started");
         assert!(w.check(&list(0, &[(1, &claude("needs", 0, ""))]), NOW).is_empty(), "unchanged");
+        assert!(w.working().is_empty());
         assert!(w.check(&list(0, &[(1, &claude("working", 0, ""))]), NOW).is_empty(), "working is not an alert");
+        assert_eq!(w.working(), ["1@501"]);
         let a = w.check(&list(0, &[(1, &claude("needs", 0, r#","need":"permission","tool":"Bash","request":{"command":"rm -rf build"}"#))]), NOW);
         assert_eq!(a.len(), 1);
         assert_eq!((a[0].session, a[0].created, a[0].kind), (1, 501, "needs"));
@@ -249,5 +275,11 @@ mod tests {
             log.after(log.last_id() - 1)[0].to_json(),
             format!(r#"{{"id":{},"session":1,"created":2,"kind":"done","title":"t","body":"b"}}"#, log.last_id())
         );
+        // Sessions starting or stopping work count as a change, without an alert.
+        let before = log.last_id();
+        assert!(log.set_working(vec!["1@2".into()]) && !log.set_working(vec!["1@2".into()]));
+        assert_eq!((log.last_id(), log.working()), (before + 1, &["1@2".to_string()][..]));
+        assert!(log.after(before).is_empty());
+        assert!(log.set_working(Vec::new()) && log.last_id() == before + 2);
     }
 }

@@ -601,12 +601,13 @@ fn watch_claude(ctx: Arc<Ctx>) {
         };
         if let Some(reply) = reply {
             let new = watcher.check(&reply, now());
-            if !new.is_empty() {
-                let mut log = lock(&ctx.alerts);
-                for a in new {
-                    log!("alert: session {} {}", a.session, a.kind);
-                    log.push(a);
-                }
+            let mut log = lock(&ctx.alerts);
+            let changed = !new.is_empty();
+            for a in new {
+                log!("alert: session {} {}", a.session, a.kind);
+                log.push(a);
+            }
+            if log.set_working(watcher.working()) || changed {
                 ctx.new_alert.notify_all();
             }
         }
@@ -614,9 +615,11 @@ fn watch_claude(ctx: Arc<Ctx>) {
     }
 }
 
-/// `GET /alerts` (the newest alert id, at once) and `GET /alerts/N` (the alerts after N, waiting
-/// up to `ALERTS_WAIT` for one), for the iPhone app while it runs in the background. A paired
-/// device's token is required: `Authorization: Bearer TOKEN`.
+/// `GET /alerts` (at once) and `GET /alerts/N` (once something changed after N, or after
+/// `ALERTS_WAIT`), for the iPhone app while it runs in the background:
+/// `{"next":N,"working":["id@created",…],"alerts":[…]}`, the alerts after N and the sessions
+/// Claude is working in (the app stops listening when none is left). A paired device's token is
+/// required: `Authorization: Bearer TOKEN`.
 fn alerts_request(ctx: &Ctx, w: &mut TcpStream, req: &ws::Request, peer: SocketAddr) -> io::Result<()> {
     let token = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
     let known = !token.is_empty() && load_devices(&ctx.paths).iter().any(|d| ct_eq(d.token.as_bytes(), token.as_bytes()));
@@ -643,7 +646,8 @@ fn alerts_request(ctx: &Ctx, w: &mut TcpStream, req: &ws::Request, peer: SocketA
         }
     }
     let items: Vec<String> = after.map(|a| log.after(a)).unwrap_or_default().iter().map(alerts::Alert::to_json).collect();
-    let body = format!(r#"{{"next":{},"alerts":[{}]}}"#, log.last_id(), items.join(","));
+    let working: Vec<String> = log.working().iter().map(|k| json::quote(k)).collect();
+    let body = format!(r#"{{"next":{},"working":[{}],"alerts":[{}]}}"#, log.last_id(), working.join(","), items.join(","));
     drop(log);
     ws::respond(w, 200, "OK", "application/json", &[("Cache-Control", "no-store")], body.as_bytes())
 }

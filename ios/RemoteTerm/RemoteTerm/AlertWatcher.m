@@ -3,6 +3,7 @@
 #import <UserNotifications/UserNotifications.h>
 
 static NSTimeInterval const RTPollTimeout = 40;
+static NSTimeInterval const RTFirstListen = 10;
 static int64_t const RTRetryDelay = 5;
 
 @implementation AlertWatcher {
@@ -11,6 +12,10 @@ static int64_t const RTRetryDelay = 5;
     UIBackgroundTaskIdentifier _background;
     NSUInteger _generation;
     long long _next;
+    NSTimeInterval _startedAt;
+    BOOL _claudeWorking;
+    NSUInteger _posting;
+    BOOL _finishing;
 }
 
 - (instancetype)init {
@@ -53,11 +58,55 @@ static int64_t const RTRetryDelay = 5;
     }
     _generation += 1;
     _next = -1;
-    [self poll:_generation];
+    _startedAt = NSProcessInfo.processInfo.systemUptime;
+    _claudeWorking = NO;
+    NSUInteger generation = _generation;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(RTFirstListen * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf != nil && generation == strongSelf->_generation && !strongSelf->_claudeWorking) {
+            [strongSelf finish];
+        }
+    });
+    [self poll:generation];
+}
+
+- (BOOL)worthListening {
+    return _claudeWorking || NSProcessInfo.processInfo.systemUptime - _startedAt < RTFirstListen;
+}
+
+- (BOOL)anyUnmuted:(NSArray *)keys {
+    for (id key in keys) {
+        if ([key isKindOfClass:NSString.class] && ![self.muted containsObject:key]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)finish {
+    NSLog(@"alerts: nothing to wait for, stop listening");
+    if (_posting == 0) {
+        [self stop];
+        return;
+    }
+    _generation += 1;
+    [_task cancel];
+    _task = nil;
+    _finishing = YES;
+}
+
+- (void)posted {
+    if (_posting > 0) {
+        _posting -= 1;
+    }
+    if (_posting == 0 && _finishing) {
+        [self stop];
+    }
 }
 
 - (void)stop {
     _generation += 1;
+    _finishing = NO;
     [_task cancel];
     _task = nil;
     if (_background != UIBackgroundTaskInvalid) {
@@ -96,6 +145,10 @@ static int64_t const RTRetryDelay = 5;
     id body = status == 200 && data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
     NSNumber *next = [body isKindOfClass:NSDictionary.class] ? body[@"next"] : nil;
     if (![next isKindOfClass:NSNumber.class]) {
+        if (![self worthListening]) {
+            [self finish];
+            return;
+        }
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, RTRetryDelay * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             typeof(self) strongSelf = weakSelf;
@@ -114,6 +167,12 @@ static int64_t const RTRetryDelay = 5;
         }
     }
     _next = next.longLongValue;
+    NSArray *working = body[@"working"];
+    _claudeWorking = [working isKindOfClass:NSArray.class] ? [self anyUnmuted:working] : YES;
+    if (![self worthListening]) {
+        [self finish];
+        return;
+    }
     [self poll:generation];
 }
 
@@ -140,7 +199,14 @@ static int64_t const RTRetryDelay = 5;
     UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[@"rt-" stringByAppendingString:key]
                                                                           content:content
                                                                           trigger:nil];
-    [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:nil];
+    _posting += 1;
+    __weak typeof(self) weakSelf = self;
+    [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request
+                                                         withCompletionHandler:^(NSError *error) {
+                                                             dispatch_async(dispatch_get_main_queue(), ^{
+                                                                 [weakSelf posted];
+                                                             });
+                                                         }];
 }
 
 @end

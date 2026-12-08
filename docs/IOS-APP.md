@@ -26,7 +26,7 @@ What the app adds over Safari / a home-screen web app:
 | `confirm()`/`alert()` as native dialogs | WKWebView drops them otherwise (`confirm` returns false): Forget device, mode switch, no time limit |
 | Reload when iOS kills the web process | on 1 GB the WebContent process is killed in the background; without this the screen stays white (a second kill within 10 s shows the error screen instead of looping) |
 | QR pairing in the app, also from the page's "Pair this device" screen | the Camera app would open Safari, not the app |
-| Notifications for ~3 min after leaving the app | the page sleeps in the background; the app asks the Mac itself (§4) |
+| Notifications after leaving the app, while Claude works (up to ~3 min) | the page sleeps in the background; the app asks the Mac itself (§4) |
 | Native error screen | "Could not reach 192.168.1.20:7681…" instead of a blank page |
 | Page errors reported | errors before the page's `load` show a red banner (the first error, i.e. the cause, plus a count of the others) and go to the system log (`page error: …`) |
 
@@ -131,7 +131,13 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
   done after a turn of 30 s or more, nothing while someone types on the Mac) and pushes it to the
   page, which shows its banner. In the background the page is suspended, so `AlertWatcher` asks
   for a background task (iOS 12 grants about 3 minutes, iOS 13+ 30 s) and long-polls
-  `GET /alerts/N` (`Authorization: Bearer <token>`, answered within 25 s) until it expires; each
+  `GET /alerts/N` (`Authorization: Bearer <token>`): `{"next","working","alerts"}`, answered as soon
+  as something changes after N (an alert, or a session starting or stopping work) or within 25 s.
+  It only stays awake while Claude works in a session that isn't muted: 10 s at first (a prompt
+  just sent takes a moment to show as working), then it ends the task as soon as `working` has no
+  unmuted session left, once its notifications are handed to iOS. A background task keeps the
+  phone from sleeping, even locked: listening the full 3 min after every exit put rt first in
+  Settings › Battery's background activity (§8). Each
   alert becomes a local notification (one per session, a newer one replaces it), unless that
   session is muted in the page (`⋯` › Notifications, stored per device). Back in the foreground the
   poll stops and delivered notifications are cleared: the page shows the state. Permission is
@@ -156,7 +162,7 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
 cd ios
 ./build.sh                                   # page check, sync + Debug build on build-mac -> ~/Desktop/RemoteTerm.ipa
 CONFIGURATION=Release ./build.sh             # what goes on the phone
-SDK=iphonesimulator ARCHS=x86_64 ./build.sh  # simulator build (build-mac is Intel)
+SDK=iphonesimulator ARCHS=x86_64 ./build.sh  # simulator build (build-mac is Intel) -> ~/Desktop/RemoteTerm-simulator.ipa
 ```
 
 `ios/.env.local` (gitignored, 0600): `BUILD_PASS=…` (build-mac's password, as in a sibling app) and
@@ -196,6 +202,7 @@ orders of magnitude, not 5s numbers.
 | Idle page | 0.7% (two 5 s timers) | Fine |
 | Memory | ~7 MB JS heap, ~800 nodes, 5000-line scrollback | Fine for 1 GB |
 | Mac side | 0.05 s CPU (daemon) and 0.01 s (server) per 20 s, ~2 MB each | Negligible |
+| Background listening for alerts | on the 5s, rt was first in Settings › Battery's background activity: 3 min awake after every exit (25 exits in a day: up to 75 min, more than its time on screen) | **Fixed**: only while Claude works in an unmuted session, 10 s otherwise (simulator: task ended 10.2 s after leaving with nothing working; with Claude working, still listening after 20 s, then ended 18 ms after the "done" notification was handed to iOS) |
 
 ## 9. Verified, and what is left for the device
 

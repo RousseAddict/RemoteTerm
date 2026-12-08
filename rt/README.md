@@ -164,8 +164,9 @@ Every Claude started afterwards inside an rt session reports what it's doing:
 - Everything a device does (answers, messages, stops, mode changes, photos sent) is logged in `~/.rt/audit.log`.
 - `rt ls` has a CLAUDE column (`NEEDS YOU 12s`, `working 2m`, `done 5m`); `rt status` says whether the hooks are installed.
 - The list updates by itself within a second (the server pushes changes). Alerts only work while the page is
-  open. The iPhone app also notifies while it is in the background, for as long as iOS lets it run (about 3
-  minutes on iOS 12, 30 s on newer iOS): it asks the Mac itself (`GET /alerts/N` with its device token). Real
+  open. The iPhone app also notifies while it is in the background, as long as Claude works in a session you
+  didn't mute and iOS lets it run (about 3 minutes on iOS 12, 30 s on newer iOS): it asks the Mac itself
+  (`GET /alerts/N` with its device token), and goes to sleep after 10 s when nothing is working. Real
   lock-screen push needs APNs or HTTPS (M4/M6).
 - The hook (`rt hook`) prints nothing and always succeeds quickly; outside rt sessions or when rt isn't running
   it does nothing, so Claude behaves exactly as before. It sends rt a summary (tool + file/command, prompt and

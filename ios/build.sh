@@ -40,7 +40,11 @@ SDK="${SDK:-iphoneos}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"        # "-" = ad-hoc
 DEVELOPER_DIR="${DEVELOPER_DIR:-}"         # empty = whatever xcode-select points at
 REMOTE_BASE="${REMOTE_BASE:-}"             # empty = $HOME/Documents/$PROJECT_NAME
-OUTPUT_IPA="${OUTPUT_IPA:-$HOME/Desktop/$PROJECT_NAME.ipa}"
+if [ "$SDK" = iphonesimulator ]; then          # never where the phone's IPA goes
+  OUTPUT_IPA="${OUTPUT_IPA:-$HOME/Desktop/$PROJECT_NAME-simulator.ipa}"
+else
+  OUTPUT_IPA="${OUTPUT_IPA:-$HOME/Desktop/$PROJECT_NAME.ipa}"
+fi
 SYNC="${SYNC:-1}"                          # 0 = skip the rsync, build build-mac's copy as-is
 PAGE_CHECK="${PAGE_CHECK:-1}"              # 0 = skip the iOS 12 check of rt/web
 HERE="$(cd "$(dirname "$0")" && pwd)"

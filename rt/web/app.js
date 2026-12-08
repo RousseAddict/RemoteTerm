@@ -283,6 +283,10 @@ function onMessage(m) {
     case 'mode_changed':
       showToast('Mode switched: the chip updates in a moment');
       break;
+    case 'killed':
+      showToast(`Session ${m.id} ended`);
+      if (String(state.open) === String(m.id)) leaveSession();
+      break;
     case 'time':
       state.until = m.until;
       renderTimer();
@@ -1207,7 +1211,7 @@ function closeMenu() { $('menu').hidden = true; }
 function syncMenu() {
   const inSession = state.view === 'session';
   const s = inSession ? findSession(state.open) : null;
-  const shown = { main: !inSession, term: inSession && !$('view-term').hidden, claude: !!(s && s.claude) };
+  const shown = { main: !inSession, session: !!s, term: inSession && !$('view-term').hidden, claude: !!(s && s.claude) };
   for (const el of $('menu').querySelectorAll('[data-in]')) el.hidden = !shown[el.dataset.in];
   if (!state.ready) $('menu-remote').hidden = true; // nothing to change while not connected
   if (s && s.claude) $('menu-notify').setAttribute('aria-checked', String(!isMuted(s)));
@@ -1216,6 +1220,17 @@ $('menu-btn').addEventListener('click', (e) => {
   e.stopPropagation();
   if ($('menu').hidden) syncMenu();
   $('menu').hidden = !$('menu').hidden;
+});
+// Ends this session only (its shell and what runs in it), after a confirmation.
+$('menu-kill').addEventListener('click', () => {
+  const s = findSession(state.open);
+  closeMenu();
+  if (!s) return;
+  const busy = s.claude && (s.claude.state === 'working' || s.claude.state === 'needs');
+  const what = busy ? 'Claude is working in it: it stops now, with the terminal.' : 'Its terminal closes and whatever runs in it stops.';
+  const label = s.claude ? `claude · ${project(s)}` : s.running ? `${s.running} · ${s.cwd}` : s.cwd;
+  if (!confirm(`End session #${s.id} (${label})? ${what}`)) return;
+  send(`kill ${s.id} ${s.created}`);
 });
 $('menu-notify').addEventListener('click', () => {
   const s = findSession(state.open);

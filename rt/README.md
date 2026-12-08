@@ -83,7 +83,8 @@ From then on, just open the address (bookmark it, or *Share > Add to Home Screen
   Enter, which is the comfortable way to write prompts to Claude.
 - Swipe on the terminal to scroll back (in full-screen apps like vim, a swipe sends arrow keys).
 - `⋯` menu, depending on the screen: on the sessions list, the remote access time limit (+1 h, no limit) and
-  forget this device; with a terminal, the text size; in a Claude session, its notifications (on/off).
+  forget this device; with a terminal, the text size; in a Claude session, its notifications (on/off); in
+  any session, **End this session…** (asks first; ends that session only, like `rt kill`).
 
 **Screen size**: while the page is in front, the session uses the smallest screen (so the Mac window may
 show a narrower session). When the phone locks or you switch app, the Mac gets its full size back. Closing the
@@ -161,7 +162,7 @@ Every Claude started afterwards inside an rt session reports what it's doing:
 - Alerts skip the agent you're looking at, and stay quiet while you're typing on the Mac (last minute). "Done"
   only pings for turns longer than 30 s. The Mac decides (`src/alerts.rs`), the same way for every device.
   **Notifications** in a session's `⋯` menu turns them off for that session (on this device).
-- Everything a device does (answers, messages, stops, mode changes, photos sent) is logged in `~/.rt/audit.log`.
+- Everything a device does (answers, messages, stops, mode changes, photos sent, sessions ended) is logged in `~/.rt/audit.log`.
 - `rt ls` has a CLAUDE column (`NEEDS YOU 12s`, `working 2m`, `done 5m`); `rt status` says whether the hooks are installed.
 - The list updates by itself within a second (the server pushes changes). Alerts only work while the page is
   open. The iPhone app also notifies while it is in the background, as long as Claude works in a session you

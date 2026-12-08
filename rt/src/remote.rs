@@ -901,6 +901,12 @@ impl Conn {
                 let id = words.next().unwrap_or("").to_string();
                 self.keys(&id, b"\x1b[Z", "mode", r#"{"t":"mode_changed"}"#)
             }
+            // `kill ID CREATED`: ends the session the page showed, never one that got its number since.
+            "kill" => {
+                let id = words.next().unwrap_or("").to_string();
+                let created = words.next().unwrap_or("").to_string();
+                self.kill(&id, &created)
+            }
             // Agent tab: a Claude session's transcript as a timeline.
             "agent" => {
                 let id = words.next().unwrap_or("").to_string();
@@ -1217,6 +1223,28 @@ impl Conn {
             Ok(()) => {
                 self.audit(id, action, "");
                 self.send(reply)
+            }
+            Err(e) => self.send_error(&e.to_string()),
+        }
+    }
+
+    fn kill(&mut self, id: &str, created: &str) -> io::Result<()> {
+        let reply = client::request(&self.ctx.paths, proto::LIST, "").unwrap_or_default();
+        let sessions: Vec<Vec<&str>> = reply.lines().filter_map(|l| l.strip_prefix("session\t")).map(|l| l.split('\t').collect()).collect();
+        let Some(s) = sessions.iter().find(|f| !id.is_empty() && f.first() == Some(&id)) else {
+            return self.send_error("This session already ended.");
+        };
+        if s.get(9) != Some(&created) {
+            return self.send_error("This session changed on the Mac: look again.");
+        }
+        // The daemon also takes names: a session named like this number would be the one ended.
+        if sessions.iter().any(|f| f.get(1) == Some(&id) && f.first() != Some(&id)) {
+            return self.send_error("Another session is named like this number: end this one on the Mac (rt kill).");
+        }
+        match client::request(&self.ctx.paths, proto::KILL, id) {
+            Ok(_) => {
+                self.audit(id, "kill", "");
+                self.send(&format!(r#"{{"t":"killed","id":{id}}}"#))
             }
             Err(e) => self.send_error(&e.to_string()),
         }

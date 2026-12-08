@@ -735,6 +735,42 @@ fn claude_alerts_reach_the_pages_and_the_polling_app() {
 }
 
 #[test]
+fn a_device_ends_one_session_only() {
+    let env = TestEnv::new("remote-kill");
+    let remote = Remote::on(&env, &[]);
+    let (mut ws, _) = remote.pair("Phone");
+    ws.text("new 24 80");
+    ws.expect("attached");
+    ws.text("new 24 80"); // opening another detaches the first
+    ws.expect("attached");
+    let end = Instant::now() + TIMEOUT;
+    let list = loop {
+        ws.text("list");
+        let list = ws.expect("sessions");
+        if list.contains(r#"{"id":2,"#) {
+            break list;
+        }
+        assert!(Instant::now() < end, "session 2 never listed: {list}");
+    };
+    let created = num_field(&list[list.find(r#"{"id":1,"#).expect("session 1")..], "created").unwrap();
+
+    // A stale tap (the number now names another session) ends nothing.
+    ws.text(&format!("kill 1 {}", created + 1));
+    assert!(ws.expect("error").contains("changed on the Mac"));
+    ws.text(&format!("kill 9 {created}"));
+    assert!(ws.expect("error").contains("already ended"));
+
+    ws.text(&format!("kill 1 {created}"));
+    assert!(ws.expect("killed").contains(r#""id":1"#));
+    let ids = || String::from_utf8_lossy(&env.rt(&["ls"]).stdout).lines().skip(1).filter_map(|l| l.split_whitespace().next().map(String::from)).collect::<Vec<_>>();
+    env.wait_until("session 1 ended, session 2 kept", || ids() == ["2"]);
+    let audit = fs::read_to_string(env.paths.audit_log()).unwrap();
+    assert!(audit.contains("\tPhone\t1\tkill\t"), "{audit}");
+    ws.input("exit\r");
+    ws.expect("exit");
+}
+
+#[test]
 fn a_device_answers_and_talks_to_claude_without_opening_the_terminal() {
     let env = TestEnv::new("remote-answer");
     let mut mac = Conn::attach(&env, env.req(true, "", 24, 80));

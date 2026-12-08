@@ -174,6 +174,17 @@ pub fn respond<W: Write>(w: &mut W, status: u16, reason: &str, content_type: &st
     w.flush()
 }
 
+/// `304 Not Modified`: the copy the browser revalidated is still current (no body).
+pub fn respond_not_modified<W: Write>(w: &mut W, extra: &[(&str, &str)]) -> io::Result<()> {
+    let mut head = String::from("HTTP/1.1 304 Not Modified\r\nConnection: close\r\nCache-Control: no-cache\r\n");
+    for (k, v) in extra {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    w.write_all(head.as_bytes())?;
+    w.flush()
+}
+
 /// Validate an upgrade request and send the 101 answer.
 pub fn accept_upgrade<W: Write>(w: &mut W, req: &Request) -> io::Result<()> {
     let upgrade = req.header("upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));

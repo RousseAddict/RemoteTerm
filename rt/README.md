@@ -133,7 +133,8 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   lengths and Claude Code's own recap when you come back. **Tap a step** for its details: the command and its
   output, the edit's diff, the question and its answer (fetched on tap, capped, never stored on the phone).
   What Claude is doing right now and the question it waits on (with its options) sit at the bottom; under it,
-  one row: **＋**, the reply box, **↑** (send), and **Stop** while Claude works. **＋** opens the rest: slash
+  one row: **＋**, the reply box and **↑** (send), which becomes **■** (Stop, i.e. Esc) while Claude works and the
+  box is empty (it stays ↑ for 2 s after a send, so a double tap can't stop Claude). **＋** opens the rest: slash
   commands, photo, the permission mode (Shift+Tab) and the quick replies (your own too: type, then ＋). New steps appear within a second; *Load
   earlier* reads further back (the tab starts with the last 1 MB of the conversation). After `/clear` it follows
   the new conversation. **History** lists the project's other conversations (Claude Code's titles, newest

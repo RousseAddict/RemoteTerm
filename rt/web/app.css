@@ -324,6 +324,9 @@ pre.diff .more { color: var(--muted); display: block; }
 #agent-plus.open { background: var(--raise); }
 #agent-plus.open svg { transform: rotate(45deg); }
 #agent-send.empty { opacity: .45; }
+#agent-send .i-stop, #agent-send.stop .i-send { display: none; }
+#agent-send.stop .i-stop { display: block; }
+#agent-send.stop { background: var(--raise); border: 1px solid #6b2b27; color: #ffb3ad; }
 /* The ＋ menu: what used to fill two rows under the text, one tap away. */
 #agent-plus-menu {
   position: absolute; left: 8px; right: 8px; bottom: calc(100% + 6px); z-index: 12; max-width: 420px; max-height: 60vh;
@@ -341,7 +344,6 @@ pre.diff .more { color: var(--muted); display: block; }
   flex: 1; min-width: 0; resize: none; max-height: 30vh; padding: 9px 10px; border-radius: 10px;
   border: 1px solid var(--line); background: var(--raise); color: var(--text); font: 16px/1.35 -apple-system, system-ui, sans-serif;
 }
-#agent-stop { flex: none; height: 40px; padding: 0 12px; color: #ffb3ad; border-color: #6b2b27; }
 #agent-readonly { flex: none; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 13px; text-align: center; }
 #agent-back { height: 34px; color: var(--accent); border-color: var(--accent); }
 

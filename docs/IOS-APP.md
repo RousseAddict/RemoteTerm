@@ -181,7 +181,23 @@ Safari 12 xterm build. Once the 5s is retired: delete those and serve `vendor/xt
 Not legacy, keep: Objective-C (no runtime to embed on any Xcode), the native dialogs, the
 web-process reload, the accessory bar removal, the error screen, QR pairing, background alerts.
 
-## 8. Verified, and what is left for the device
+## 8. Performance (audit 2026-12-07)
+
+Measured in Chromium with the CPU slowed 4× (roughly an A7) at 320×568, on real Claude transcripts;
+orders of magnitude, not 5s numbers.
+
+| What | Measured | Outcome |
+|---|---|---|
+| Page start | ~0.5 s to the session list; xterm.js is 78% of the JavaScript (488 KB upstream, +1.6% for the Safari 12 build) | Fine. Loading xterm only when a terminal opens is possible if launching feels slow on the 5s. |
+| Page files on every load | 630 KB re-downloaded each launch and after each web-process kill: `no-cache` without a validator | **Fixed**: ETag + 304, ~2.4 KB on a reload (a new rt changes the tags, so nothing stale is kept) |
+| Agent tab update while Claude works | 20–100 ms per update, the whole timeline rebuilt (70–150 items) | **Fixed**: unchanged rows are kept (signature = the item's JSON); 1–4 ms per update, same DOM as a full rebuild |
+| Terminal showing a working Claude | ~10% of the main thread (status line redrawn ~10×/s, 18 layouts/s) | Known; the Agent tab detaches the terminal, so it costs nothing there |
+| Terminal throughput | 30,000 lines in < 1 s | Fine |
+| Idle page | 0.7% (two 5 s timers) | Fine |
+| Memory | ~7 MB JS heap, ~800 nodes, 5000-line scrollback | Fine for 1 GB |
+| Mac side | 0.05 s CPU (daemon) and 0.01 s (server) per 20 s, ~2 MB each | Negligible |
+
+## 9. Verified, and what is left for the device
 
 Verified:
 - Build: zero warnings with `CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE`, so the compiler

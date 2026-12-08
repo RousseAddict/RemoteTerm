@@ -694,10 +694,28 @@ fn handle(ctx: &Arc<Ctx>, stream: TcpStream, peer: SocketAddr) -> io::Result<()>
                 "default-src 'self'; connect-src 'self' ws://{host}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
                  frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
             );
-            ws::respond(&mut w, 200, "OK", content_type, &[("Content-Security-Policy", &csp), ("X-Frame-Options", "DENY")], &body)
+            // `no-cache` + ETag: the browser keeps its copy and asks each time whether it changed,
+            // so an unchanged page costs a 304 instead of 630 KB (and a new rt is picked up at once).
+            let etag = etag(&body);
+            let headers = [("Content-Security-Policy", csp.as_str()), ("X-Frame-Options", "DENY"), ("ETag", etag.as_str())];
+            if req.header("if-none-match").is_some_and(|v| etag_matches(v, &etag)) {
+                return ws::respond_not_modified(&mut w, &headers);
+            }
+            ws::respond(&mut w, 200, "OK", content_type, &headers, &body)
         }
         None => ws::respond(&mut w, 404, "Not Found", "text/plain", &[], b"not found\n"),
     }
+}
+
+/// Strong validator of a file's content (FNV-1a, 64 bits: a change detector, not a security check).
+fn etag(body: &[u8]) -> String {
+    let hash = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("\"{hash:016x}\"")
+}
+
+/// `If-None-Match`: a list of tags (weak ones too, for a GET) or `*`.
+fn etag_matches(header: &str, etag: &str) -> bool {
+    header.split(',').map(|t| t.trim()).any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == etag)
 }
 
 /// The page's files, built into the binary. `RT_WEB_DIR` serves them from disk instead
@@ -1403,6 +1421,17 @@ fn web_env() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn etags() {
+        let tag = etag(b"hello");
+        assert_eq!(tag, "\"a430d84680aabd0b\"", "FNV-1a 64 of 'hello'");
+        assert_ne!(etag(b"hello!"), tag);
+        assert!(etag_matches(&tag, &tag));
+        assert!(etag_matches(&format!("\"x\", W/{tag}"), &tag));
+        assert!(etag_matches("*", &tag));
+        assert!(!etag_matches("\"a430d84680aabd0c\"", &tag));
+    }
 
     #[test]
     fn host_names() {

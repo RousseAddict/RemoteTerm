@@ -256,9 +256,18 @@ fn remote_access_toggles_the_port_and_serves_the_page() {
     assert!(status.contains("200"), "{status}");
     assert!(String::from_utf8_lossy(&body).contains("<title>rt</title>"));
     assert!(head.contains("Content-Security-Policy: default-src 'self'"), "{head}");
-    let (status, _, body) = http_get(port, &remote.host(), "/xterm.js");
+    let (status, head, body) = http_get(port, &remote.host(), "/xterm.js");
     assert!(status.contains("200") && body.len() > 100_000);
     assert!(!String::from_utf8_lossy(&body).contains("?."), "xterm.js must be the Safari 12 build");
+    // Revalidation: the same file again costs a 304 with no body; another tag gets the file.
+    let tag = head.lines().find_map(|l| l.strip_prefix("ETag: ")).expect("ETag").to_string();
+    assert!(head.contains("Cache-Control: no-cache"), "{head}");
+    let (status, head, body) = http_get_with(port, &remote.host(), "/xterm.js", &format!("If-None-Match: {tag}\r\n"));
+    assert!(status.contains(" 304 ") && body.is_empty() && head.contains(&format!("ETag: {tag}")), "{head}");
+    let (status, _, body) = http_get_with(port, &remote.host(), "/xterm.js", "If-None-Match: \"0000000000000000\"\r\n");
+    assert!(status.contains(" 200 ") && body.len() > 100_000, "{status}");
+    let (_, app_head, _) = http_get(port, &remote.host(), "/app.js");
+    assert!(!app_head.contains(&format!("ETag: {tag}")), "each file has its own tag");
     assert!(http_get(port, &remote.host(), "/compat.js").0.contains("200"));
     assert!(http_get(port, &remote.host(), "/nope").0.contains("404"));
     // The QR code's upper-case link redirects to the page with the code in the #fragment.

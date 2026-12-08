@@ -15,6 +15,17 @@ const STATUS_MARK = { ok: '✓', error: '✗', stopped: '⊘', running: '' };
 const STATUS_WORD = { ok: 'done', error: 'failed', stopped: 'stopped or refused', running: 'running' };
 const openGroups = new Set(); // folded runs opened by the user (key: first item's n)
 let drawQueued = false;
+// Rows already built, kept while their item is unchanged: a redraw comes with every update while
+// Claude works, and rebuilding the whole timeline took 20–100 ms on an A7. Key: the item's n, or
+// "f" + n for a folded run; sig: the item's JSON (plus the run's open state).
+let rows = new Map();
+let rowsFor = '';               // conversation the rows belong to
+const itemSigs = new WeakMap(); // item -> its JSON, computed once per item object
+const sigOf = (it) => {
+  let sig = itemSigs.get(it);
+  if (sig === undefined) { sig = JSON.stringify(it); itemSigs.set(it, sig); }
+  return sig;
+};
 let stepFor = null;           // tool id whose details are shown
 
 // ---------------------------------------------------------------------------------------------
@@ -73,30 +84,43 @@ function drawAgent(opts = {}) {
   const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
   const box = $('agent-items');
   const before = Number(box.dataset.count || 0);
-  box.textContent = '';
+  const conversation = a ? `${a.id}|${a.file}|${a.past ? 1 : 0}` : '';
+  if (conversation !== rowsFor) { rows = new Map(); rowsFor = conversation; box.textContent = ''; }
   $('agent-title').textContent = a ? `${a.past ? 'Past conversation · ' : ''}${a.title || 'Conversation'}` : '';
   $('agent-history').hidden = !a;
   $('agent-more').hidden = !(a && a.more);
   let count = 0;
-  if (!a) {
-    box.appendChild(el('p', 'agent-empty', state.agentError || 'Loading the conversation…'));
+  const items = a ? [...a.items.values()].sort((x, y) => x.n - y.n) : [];
+  if (!items.length) {
+    rows = new Map();
+    box.textContent = '';
+    box.appendChild(el('p', 'agent-empty', !a ? state.agentError || 'Loading the conversation…' : 'Nothing yet: send Claude a prompt below.'));
   } else {
-    const items = [...a.items.values()].sort((x, y) => x.n - y.n);
     count = items.length;
-    if (!items.length) box.appendChild(el('p', 'agent-empty', 'Nothing yet: send Claude a prompt below.'));
+    const next = new Map();
+    const nodes = [];
+    const use = (key, sig, make) => {
+      const old = rows.get(key);
+      const node = old && old.sig === sig ? old.node : make();
+      next.set(key, { sig, node });
+      nodes.push(node);
+    };
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (foldable(it)) {
         let j = i;
         while (j + 1 < items.length && foldable(items[j + 1])) j++;
         if (j > i) {
-          box.appendChild(foldedRun(items.slice(i, j + 1)));
+          const run = items.slice(i, j + 1);
+          use(`f${it.n}`, `${openGroups.has(it.n) ? 1 : 0}${run.map(sigOf).join('\n')}`, () => foldedRun(run));
           i = j;
           continue;
         }
       }
-      box.appendChild(itemEl(it));
+      use(it.n, sigOf(it), () => itemEl(it));
     }
+    rows = next;
+    placeRows(box, nodes);
   }
   box.dataset.count = String(count);
   renderAgentLive();
@@ -108,6 +132,15 @@ function drawAgent(opts = {}) {
   } else if (count > before) {
     $('agent-new').hidden = false;
   }
+}
+
+// Put `nodes` in `box` in this order, moving only what isn't already in place.
+function placeRows(box, nodes) {
+  nodes.forEach((node, i) => {
+    const at = box.childNodes[i];
+    if (at !== node) box.insertBefore(node, at || null);
+  });
+  while (box.childNodes.length > nodes.length) box.removeChild(box.lastChild);
 }
 
 const foldable = (it) => it.k === 'tool' && FOLDED[it.name] && it.st === 'ok';
@@ -317,10 +350,11 @@ function renderAgentLive() {
   $('agent-readonly').hidden = canTalk;
   $('agent-readonly-text').textContent = past ? 'A past conversation (read-only).' : 'Claude is not running in this session.';
   $('agent-back').hidden = !past || !c;
+  claudeBusy = canTalk && (c.state === 'working' || c.state === 'needs');
+  syncSendButton();
   if (canTalk) {
-    $('agent-stop').hidden = !(c.state === 'working' || c.state === 'needs');
     $('agent-mode-name').textContent = modeName(c) || 'Permission mode';
-    $('agent-text').placeholder = c.state === 'working' ? 'Reply (read after this step)…' : 'Reply to Claude…';
+    $('agent-text').placeholder = c.state === 'working' ? 'Reply (after this step)…' : 'Reply to Claude…';
     renderReceipt();
   }
 }
@@ -696,10 +730,28 @@ $('agent-scroll').addEventListener('scroll', () => {
   if (s.scrollHeight - s.scrollTop - s.clientHeight < 60) $('agent-new').hidden = true;
 }, { passive: true });
 
+// The round button is ↑ (send) or, while Claude works and the box is empty, ■ (Stop, i.e. Esc).
+// Right after a send it stays ↑ for a moment: Claude starts working then, and a second tap on the
+// same spot must not stop it.
+let claudeBusy = false;
+let sendGraceUntil = 0;
+const SEND_GRACE = 2000;
+function syncSendButton() {
+  const empty = !$('agent-text').value.trim();
+  const stop = claudeBusy && empty && Date.now() >= sendGraceUntil;
+  const b = $('agent-send');
+  b.classList.toggle('stop', stop);
+  b.classList.toggle('primary', !stop);
+  b.classList.toggle('empty', empty && !stop); // a dim arrow: nothing to send yet
+  b.setAttribute('aria-label', stop ? 'Stop Claude (Esc)' : 'Send');
+}
+
 function agentSend() {
   const t = $('agent-text');
   if (!t.value.trim()) return;
   sayTo(state.open, t.value);
+  sendGraceUntil = Date.now() + SEND_GRACE;
+  setTimeout(syncSendButton, SEND_GRACE + 50);
   t.value = '';
   openPlus(false);
   agentAutosize();
@@ -710,9 +762,12 @@ function agentAutosize() {
   const t = $('agent-text');
   t.style.height = 'auto';
   t.style.height = `${Math.min(t.scrollHeight, window.innerHeight * 0.3)}px`;
-  $('agent-send').classList.toggle('empty', !t.value.trim()); // a dim arrow: nothing to send yet
+  syncSendButton();
 }
-$('agent-send').addEventListener('click', agentSend);
+$('agent-send').addEventListener('click', () => {
+  if (!$('agent-send').classList.contains('stop')) { agentSend(); return; }
+  if (state.open !== null) send(`stop ${state.open}`);
+});
 $('agent-text').addEventListener('input', () => {
   const t = $('agent-text');
   if (t.value === '/') { t.value = ''; openCommands(); } // typing "/" first opens the picker
@@ -721,7 +776,6 @@ $('agent-text').addEventListener('input', () => {
 $('agent-text').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); agentSend(); }
 });
-$('agent-stop').addEventListener('click', () => { if (state.open !== null) send(`stop ${state.open}`); });
 $('agent-mode').addEventListener('click', () => { if (state.open !== null) confirmMode(state.open); });
 
 // The ＋ menu (commands, photo, permission mode, quick replies): kept off the screen so the

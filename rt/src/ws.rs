@@ -157,6 +157,27 @@ pub fn read_request<R: BufRead>(r: &mut R) -> io::Result<Request> {
     Ok(Request { method: method.to_string(), path, headers })
 }
 
+/// Send a file as a 200 response, `len` bytes read in chunks (it may be far bigger than what
+/// should sit in memory), then let the connection close.
+pub fn respond_file<W: Write, R: Read>(w: &mut W, content_type: &str, extra: &[(&str, &str)], body: R, len: u64) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nConnection: close\r\n\
+         X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+    );
+    for (k, v) in extra {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut out = io::BufWriter::with_capacity(64 * 1024, w);
+    out.write_all(head.as_bytes())?;
+    let sent = io::copy(&mut body.take(len), &mut out)?;
+    out.flush()?;
+    if sent < len {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file got shorter while it was sent"));
+    }
+    Ok(())
+}
+
 /// Write a complete response and let the connection close afterwards.
 pub fn respond<W: Write>(w: &mut W, status: u16, reason: &str, content_type: &str, extra: &[(&str, &str)], body: &[u8]) -> io::Result<()> {
     let mut head = format!(

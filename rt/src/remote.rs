@@ -16,7 +16,9 @@
 //!   device (`time add SECS`, `time none`).
 //! - Claude alerts (`alerts`) are pushed to pages as `alert` messages; the iPhone app, asleep
 //!   in the background, polls `GET /alerts/N` with its device token instead.
-use crate::{agent, claude, client, json};
+//! - The iPhone app's file browser lists and downloads the files of a session's folder
+//!   (`GET /files/…`, `GET /file/…`, with its device token; `files.rs`).
+use crate::{agent, claude, client, files, json};
 use crate::paths::Paths;
 use crate::proto::{self, AttachReq, ClientKind, Dec};
 use crate::alerts;
@@ -635,9 +637,7 @@ fn watch_claude(ctx: Arc<Ctx>) {
 /// Claude is working in (the app stops listening when none is left). A paired device's token is
 /// required: `Authorization: Bearer TOKEN`.
 fn alerts_request(ctx: &Ctx, w: &mut TcpStream, req: &ws::Request, peer: SocketAddr) -> io::Result<()> {
-    let token = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
-    let known = !token.is_empty() && load_devices(&ctx.paths).iter().any(|d| ct_eq(d.token.as_bytes(), token.as_bytes()));
-    if !known {
+    if device_of(ctx, req).is_none() {
         log!("refused alerts for {peer}: unknown device token");
         return ws::respond(w, 401, "Unauthorized", "text/plain", &[], b"not paired\n");
     }
@@ -664,6 +664,90 @@ fn alerts_request(ctx: &Ctx, w: &mut TcpStream, req: &ws::Request, peer: SocketA
     let body = format!(r#"{{"next":{},"working":[{}],"alerts":[{}]}}"#, log.last_id(), working.join(","), items.join(","));
     drop(log);
     ws::respond(w, 200, "OK", "application/json", &[("Cache-Control", "no-store")], body.as_bytes())
+}
+
+/// The paired device whose token the request carries (`Authorization: Bearer TOKEN`).
+fn device_of(ctx: &Ctx, req: &ws::Request) -> Option<Device> {
+    let token = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+    if token.is_empty() {
+        return None;
+    }
+    load_devices(&ctx.paths).into_iter().find(|d| ct_eq(d.token.as_bytes(), token.as_bytes()))
+}
+
+/// The folder of session `key` (`ID@CREATED`: a number since given to a newer session doesn't
+/// count), as the file browser shows it.
+fn session_folder(paths: &Paths, key: &str) -> Result<PathBuf, &'static str> {
+    let (id, created) = key.split_once('@').ok_or("This session isn't known.")?;
+    let reply = client::request(paths, proto::LIST, "").map_err(|_| "rt isn't running on the Mac anymore.")?;
+    let f = reply
+        .lines()
+        .filter_map(|l| l.strip_prefix("session\t"))
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .find(|f| f.first() == Some(&id) && f.get(9) == Some(&created))
+        .ok_or("This session ended.")?;
+    let claude_cwd = f.get(8).and_then(|j| json::parse(j).ok()).map(|c| c.str_of("cwd").to_string()).unwrap_or_default();
+    let shell = f.get(11).and_then(|p| p.parse::<i32>().ok()).filter(|&p| p > 0);
+    let home = std::env::var("HOME").unwrap_or_default();
+    files::session_root(shell, &claude_cwd, f.get(5).copied().unwrap_or(""), &home).ok_or("This session's folder is gone.")
+}
+
+/// `GET /files/ID@CREATED/PATH`: a folder of the session (JSON: `path` as shown, `total`, and
+/// `entries` of `{name, dir, size, mtime}`), and `GET /file/ID@CREATED/PATH`: a file of it.
+/// PATH is percent-encoded and relative to the session's folder. A paired device's token is
+/// required, as for `/alerts`; errors are one plain sentence for the app to show.
+fn files_request(ctx: &Ctx, w: &mut TcpStream, req: &ws::Request, peer: SocketAddr, rest: &str, download: bool) -> io::Result<()> {
+    let Some(device) = device_of(ctx, req) else {
+        log!("refused files for {peer}: unknown device token");
+        return ws::respond(w, 401, "Unauthorized", "text/plain", &[], b"not paired\n");
+    };
+    let no_store = ("Cache-Control", "no-store");
+    let fail = |w: &mut TcpStream, msg: &str| ws::respond(w, 404, "Not Found", "text/plain; charset=utf-8", &[no_store], format!("{msg}\n").as_bytes());
+    let (key, rel) = rest.split_once('/').unwrap_or((rest, ""));
+    let Some(rel) = files::percent_decode(rel) else { return fail(w, "That name isn't valid.") };
+    let root = match session_folder(&ctx.paths, key) {
+        Ok(r) => r,
+        Err(msg) => return fail(w, msg),
+    };
+    let path = match files::resolve(&root, &rel) {
+        Ok(p) => p,
+        Err(msg) => return fail(w, msg),
+    };
+    let home = std::env::var("HOME").unwrap_or_default();
+    let shown = files::shown(&path, &home);
+    if !download {
+        if !path.is_dir() {
+            return fail(w, "That's a file, not a folder.");
+        }
+        let (entries, total) = match files::list(&path, &root) {
+            Ok(v) => v,
+            Err(e) => return fail(w, &format!("This folder can't be read on the Mac: {e}")),
+        };
+        let items: Vec<String> = entries
+            .iter()
+            .map(|e| format!(r#"{{"name":{},"dir":{},"size":{},"mtime":{}}}"#, json_str(&e.name), e.dir, e.size, e.mtime))
+            .collect();
+        let body = format!(r#"{{"path":{},"total":{total},"entries":[{}]}}"#, json_str(&shown), items.join(","));
+        return ws::respond(w, 200, "OK", "application/json", &[no_store], body.as_bytes());
+    }
+    let (file, len) = match files::open(&path) {
+        Ok(v) => v,
+        Err(msg) => return fail(w, msg),
+    };
+    log!("device '{}' downloads {shown} ({} KB)", device.name, len / 1024);
+    audit(&ctx.paths, &device.name, key.split('@').next().unwrap_or("-"), "file", &shown);
+    // Never shown by a browser on this origin (an .html from the project could read the page's token).
+    let headers = [no_store, ("Content-Disposition", "attachment"), ("Content-Security-Policy", "sandbox")];
+    ws::respond_file(w, "application/octet-stream", &headers, file, len)
+}
+
+/// One line per action taken from a device, in `~/.rt/audit.log` (private).
+fn audit(paths: &Paths, device: &str, session: &str, action: &str, detail: &str) {
+    let line = format!("{}\t{}\t{}\t{}\t{}\n", local_time(now(), "%Y-%m-%d %H:%M:%S"), device, session, action, claude::snippet(detail, 300));
+    let file = OpenOptions::new().create(true).append(true).mode(0o600).open(paths.audit_log());
+    if let Ok(mut f) = file {
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
 fn handle(ctx: &Arc<Ctx>, stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
@@ -695,6 +779,12 @@ fn handle(ctx: &Arc<Ctx>, stream: TcpStream, peer: SocketAddr) -> io::Result<()>
     }
     if req.path == "/alerts" || req.path.starts_with("/alerts/") {
         return alerts_request(ctx, &mut w, &req, peer);
+    }
+    if let Some(rest) = req.path.strip_prefix("/files/") {
+        return files_request(ctx, &mut w, &req, peer, rest, false);
+    }
+    if let Some(rest) = req.path.strip_prefix("/file/") {
+        return files_request(ctx, &mut w, &req, peer, rest, true);
     }
     // Pairing link from the QR code: /P/CODE → the page, with the code in the #fragment (never
     // sent to the server again, and removed from the address bar by the page).
@@ -1130,20 +1220,8 @@ impl Conn {
         }
     }
 
-    /// One line per action taken from a device, in `~/.rt/audit.log` (private).
     fn audit(&self, session: &str, action: &str, detail: &str) {
-        let line = format!(
-            "{}\t{}\t{}\t{}\t{}\n",
-            local_time(now(), "%Y-%m-%d %H:%M:%S"),
-            self.device.as_deref().unwrap_or("?"),
-            session,
-            action,
-            claude::snippet(detail, 300)
-        );
-        let file = OpenOptions::new().create(true).append(true).mode(0o600).open(self.ctx.paths.audit_log());
-        if let Ok(mut f) = file {
-            let _ = f.write_all(line.as_bytes());
-        }
+        audit(&self.ctx.paths, self.device.as_deref().unwrap_or("?"), session, action, detail);
     }
 
     fn type_into(&self, id: &str, data: &[u8]) -> io::Result<()> {

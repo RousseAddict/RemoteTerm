@@ -10,6 +10,7 @@ pub mod alerts;
 pub mod claude;
 pub mod client;
 pub mod daemon;
+pub mod files;
 pub mod json;
 pub mod paths;
 pub mod proto;

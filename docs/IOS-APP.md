@@ -142,14 +142,15 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
   In a browser `rtKeyboard` is never called and the focus decides, as before.
 - **User agent**: `… Mobile/15E148 rtapp/1.0`; the page shows the device as "iPhone app".
 - **Page ↔ app contract** (the app's sources carry no comments, so it is written here):
-  - app → page: `window.rtApp = { scan, notify }` before the page's scripts (what the app can do;
+  - app → page: `window.rtApp = { scan, notify, files }` before the page's scripts (what the app can do;
     an older app has none, and the page then shows nothing app-specific); `window.rtKeyboard(bool)`;
     `window.rtOpen(session)` when a notification is tapped (sent after the page's `load`; the page
     opens that session's peek sheet once it has the session list).
   - page → app (`webkit.messageHandlers.rt`, `{kind, message}`): `load`, `error`, `console` (bridge.js);
     `auth` (the device token, after each authentication), `mute` (JSON list of `"id@created"`),
-    `addrs` (JSON list of the Mac's `host:port` addresses), `scan` (open the QR scanner) from app.js.
-    The app accepts `auth`, `mute`, `addrs` and `scan` only from the main frame of one of the Mac's
+    `addrs` (JSON list of the Mac's `host:port` addresses), `scan` (open the QR scanner), `files` (the
+    open session's `"id@created"`: open the file browser) from app.js.
+    The app accepts `auth`, `mute`, `addrs`, `scan` and `files` only from the main frame of one of the Mac's
     origins (the saved one, the one loaded, or a kept alternate), never logs the token, and forgets
     it when you change Mac.
 - **Notifications**: the Mac decides what is worth an alert (`rt/src/alerts.rs`: needs you, error,
@@ -169,6 +170,21 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
   asked right after the first authentication. Why not APNs: real push (phone locked for long,
   app closed, away from home) needs an App ID with push, an APNs key on the Mac and a test that
   push works for an AppSync-installed app; set aside on 2026-12-07 in favour of this.
+- **Files** (2026-12-10, `FilesViewController.m`): the page's `⋯` › **Files…** (shown only when
+  `rtApp.files`) sends `files`; the app opens its own browser, full screen, and asks the Mac itself
+  with the device token, on the origin the page is loaded from: `GET /files/ID@CREATED/PATH` (JSON
+  `{path, total, entries: [{name, dir, size, mtime}]}`) and `GET /file/ID@CREATED/PATH` (the bytes).
+  PATH is relative to the session's folder (the Mac decides which: `rt/src/files.rs`) and
+  percent-encoded; errors come back as one sentence, shown as is. One table per folder in a
+  navigation controller; Name/Recent and Show/Hide hidden in the toolbar (`filesRecent`,
+  `filesHidden` in user defaults). A tap downloads to `tmp/rt-files/<uuid>/<name>` (progress bar
+  under the navigation bar; a file over 100 MB asks first), then: UTF-8 text up to 1 MB in a
+  Menlo text view (code reads better monospaced, and QuickLook can't be counted on for extensions
+  iOS doesn't know, like `.rs` or `.toml`), else QuickLook if it can, else the share sheet. Swipe left: share sheet directly. Leaving a folder cancels its download;
+  Done deletes `tmp/rt-files`. Why native: WKWebView can't download on iOS 12 (WKDownload is iOS
+  14.5), and a file opened in the page's own web view would replace the page. Checked in the
+  simulator (build-mac, 2026-12-10) with a scratch copy of the app that tapped by itself: listing,
+  sorting, hidden files, the text viewer, QuickLook on a PNG, the share sheet.
 - **Menu**: a three-finger long press: Reload, Scan a pairing QR code, Change Mac.
 - **Entitlements** (`RemoteTerm.entitlements`, device builds only): `application-identifier` and
   `get-task-allow`. The latter lets Safari's Web Inspector (Develop menu) attach to the page on the

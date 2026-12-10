@@ -1212,7 +1212,7 @@ function closeMenu() { $('menu').hidden = true; }
 function syncMenu() {
   const inSession = state.view === 'session';
   const s = inSession ? findSession(state.open) : null;
-  const shown = { main: !inSession, session: !!s, term: inSession && !$('view-term').hidden, claude: !!(s && s.claude) };
+  const shown = { main: !inSession, session: !!s, term: inSession && !$('view-term').hidden, claude: !!(s && s.claude), files: !!(s && rtApp && rtApp.files) };
   for (const el of $('menu').querySelectorAll('[data-in]')) el.hidden = !shown[el.dataset.in];
   if (!state.ready) $('menu-remote').hidden = true; // nothing to change while not connected
   if (s && s.claude) $('menu-notify').setAttribute('aria-checked', String(!isMuted(s)));
@@ -1232,6 +1232,12 @@ $('menu-kill').addEventListener('click', () => {
   const label = s.claude ? `claude · ${project(s)}` : s.running ? `${s.running} · ${s.cwd}` : s.cwd;
   if (!confirm(`End session #${s.id} (${label})? ${what}`)) return;
   send(`kill ${s.id} ${s.created}`);
+});
+// The session's folder, in the iPhone app's own file browser (it asks the Mac with its token).
+$('menu-files').addEventListener('click', () => {
+  const s = findSession(state.open);
+  closeMenu();
+  if (s) tellApp('files', sessionKey(s.id, s.created));
 });
 $('menu-notify').addEventListener('click', () => {
   const s = findSession(state.open);

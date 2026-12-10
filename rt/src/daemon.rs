@@ -688,6 +688,9 @@ fn attach(d: &Arc<Daemon>, mut sock: UnixStream, req: AttachReq) -> io::Result<(
     Ok(())
 }
 
+/// `daemon` line, then one `session` line each: id, name, windows, size, running program, start
+/// folder, age, phones, Claude (JSON), created, last output, shell pid. Fields are only ever
+/// appended: a new remote server may be talking to an older daemon (it lives until its last session ends).
 fn list(d: &Daemon) -> String {
     let sessions = lock(&d.sessions);
     let mut out = format!(
@@ -707,7 +710,7 @@ fn list(d: &Daemon) -> String {
         // Claude's state as one JSON object (no tabs or newlines in compact JSON), or empty.
         let claude = lock(&s.claude).as_ref().map(Claude::to_json).unwrap_or_default();
         out.push_str(&format!(
-            "session\t{}\t{}\t{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "session\t{}\t{}\t{}\t{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.id,
             s.name,
             windows,
@@ -719,7 +722,8 @@ fn list(d: &Daemon) -> String {
             remote,
             claude,
             unix(s.created),
-            s.last_output.load(Ordering::Relaxed) / 1000
+            s.last_output.load(Ordering::Relaxed) / 1000,
+            s.pid
         ));
     }
     out

@@ -180,7 +180,7 @@
   </div>
 
   <!-- What fits the view (syncMenu): remote access and this device on the home screen, text size
-       with a terminal, notifications in a Claude session. -->
+       with a terminal, notifications in a Claude session, the session's files in the iPhone app. -->
   <div id="menu" hidden role="menu">
     <div id="menu-remote" class="menu-block" data-in="main">
       <div class="menu-row"><span>Remote access</span><span id="menu-time" class="menu-value"></span></div>
@@ -195,6 +195,7 @@
       <button id="menu-notify" class="switch" role="switch" aria-checked="true" aria-labelledby="menu-notify-label"><span></span></button>
     </div>
     <div class="menu-row" data-in="term"><span>Text size</span><span><button id="font-down" aria-label="Smaller text">A−</button><button id="font-up" aria-label="Larger text">A+</button></span></div>
+    <button id="menu-files" class="menu-item plain" data-in="files">Files…</button>
     <button id="menu-kill" class="menu-item" data-in="session">End this session…</button>
     <button id="menu-forget" class="menu-item" data-in="main">Forget this device…</button>
     <p class="menu-note" id="menu-device" data-in="main"></p>

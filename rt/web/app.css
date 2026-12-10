@@ -131,6 +131,7 @@ main { flex: 1; min-height: 0; position: relative; }
 .menu-row button { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; width: 44px; height: 36px; padding: 0; margin-left: 6px; }
 .menu-item { display: block; width: 100%; text-align: left; background: none; border: 0; padding: 10px 8px; border-radius: 8px; color: var(--bad); }
 .menu-item:active { background: var(--panel); }
+.menu-item.plain { color: var(--text); }
 .menu-note { margin: 2px 8px 6px; font-size: 12px; color: var(--muted); }
 .menu-label small { display: block; color: var(--muted); font-size: 12px; }
 .menu-row .switch {

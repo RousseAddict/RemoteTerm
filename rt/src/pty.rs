@@ -130,6 +130,29 @@ pub fn proc_name(pid: i32) -> String {
     }
 }
 
+/// Current folder of a process (it follows the shell's `cd`). None if it can't be read.
+pub fn proc_cwd(pid: i32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut info).cast(), size) };
+        if n != size {
+            return None;
+        }
+        // `vip_path` is a C string of MAXPATHLEN bytes (declared as 32 × 32 by the libc crate).
+        let raw = &info.pvi_cdir.vip_path;
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), std::mem::size_of_val(raw)) };
+        let end = bytes.iter().position(|&b| b == 0)?;
+        (end > 0).then(|| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end])))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+}
+
 /// Replace the current process with a plain login shell. Used whenever rt is disabled or fails,
 /// so a terminal window always ends up with a working shell.
 pub fn exec_login_shell() -> ! {

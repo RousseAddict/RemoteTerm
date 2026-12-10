@@ -19,6 +19,7 @@
 		2A00000000000000000000D9 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2A00000000000000000000C1 /* Assets.xcassets */; };
 		2A00000000000000000000DA /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 2A00000000000000000000C2 /* PrivacyInfo.xcprivacy */; };
 		2A00000000000000000000DB /* AlertWatcher.m in Sources */ = {isa = PBXBuildFile; fileRef = 2A00000000000000000000C5 /* AlertWatcher.m */; };
+		2A00000000000000000000DC /* FilesViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = 2A00000000000000000000C7 /* FilesViewController.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -45,6 +46,8 @@
 		2A00000000000000000000C3 /* RemoteTerm.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = RemoteTerm.entitlements; sourceTree = "<group>"; };
 		2A00000000000000000000C4 /* AlertWatcher.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AlertWatcher.h; sourceTree = "<group>"; };
 		2A00000000000000000000C5 /* AlertWatcher.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = AlertWatcher.m; sourceTree = "<group>"; };
+		2A00000000000000000000C6 /* FilesViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FilesViewController.h; sourceTree = "<group>"; };
+		2A00000000000000000000C7 /* FilesViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FilesViewController.m; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -91,6 +94,8 @@
 				2A00000000000000000000B8 /* ServerAddress.m */,
 				2A00000000000000000000C4 /* AlertWatcher.h */,
 				2A00000000000000000000C5 /* AlertWatcher.m */,
+				2A00000000000000000000C6 /* FilesViewController.h */,
+				2A00000000000000000000C7 /* FilesViewController.m */,
 				2A00000000000000000000BB /* WKWebView+RTKeyboard.h */,
 				2A00000000000000000000BC /* WKWebView+RTKeyboard.m */,
 				2A00000000000000000000BD /* Theme.h */,
@@ -182,6 +187,7 @@
 				2A00000000000000000000D5 /* ScannerViewController.m in Sources */,
 				2A00000000000000000000D6 /* WKWebView+RTKeyboard.m in Sources */,
 				2A00000000000000000000DB /* AlertWatcher.m in Sources */,
+				2A00000000000000000000DC /* FilesViewController.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

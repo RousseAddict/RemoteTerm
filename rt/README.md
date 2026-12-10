@@ -84,7 +84,8 @@ From then on, just open the address (bookmark it, or *Share > Add to Home Screen
 - Swipe on the terminal to scroll back (in full-screen apps like vim, a swipe sends arrow keys).
 - `⋯` menu, depending on the screen: on the sessions list, the remote access time limit (+1 h, no limit) and
   forget this device; with a terminal, the text size; in a Claude session, its notifications (on/off); in
-  any session, **End this session…** (asks first; ends that session only, like `rt kill`).
+  any session, **Files…** (iPhone app only, below) and **End this session…** (asks first; ends that session
+  only, like `rt kill`).
 
 **Over a VPN** (e.g. OpenVPN to your router, with a route to this Mac): use the Mac's IP address
 (`rt remote on` prints it), not `<mac>.local`. Bonjour names only resolve on the home network. The
@@ -105,8 +106,17 @@ sleeps it). Encryption and access from anywhere come in M4.
 
 **iPhone app** (also for an iPhone 5s on iOS 12): `ios/` wraps this page in a small native app (no browser
 bars, keyboard-aware layout, QR pairing from its own camera, native dialogs, notifications for a while after
-you leave it). Build and install: `docs/IOS-APP.md`. The page itself
+you leave it, and a native file browser). Build and install: `docs/IOS-APP.md`. The page itself
 runs on iOS 12.2+ (Safari 12.1) too: keep it that way with `web/safari12-check.mjs` (below).
+
+**Files of a session** (iPhone app, `⋯` › **Files…**): browse the session's folder and get a file onto the
+phone: text and code open in a viewer, images/PDF/video in QuickLook, anything else in the share sheet (**Save to
+Files**, AirDrop, Mail…); swipe left on a file to share it directly. The folder is where the session's shell is
+now (it follows `cd`), else Claude's folder, else where the session started. Nothing outside it is listed or sent
+(`..` is refused, links leading out are left out), and pipes or devices are never opened. Read only: nothing on
+the Mac changes. Each download is logged in `audit.log`. The app asks the Mac directly with its device token
+(`GET /files/ID@CREATED/PATH`, `GET /file/…`): sessions of a daemon started before this version only know Claude's
+folder or the starting one, until the daemon restarts.
 
 ## Claude Code: see and answer from the phone (M3)
 
@@ -167,7 +177,7 @@ Every Claude started afterwards inside an rt session reports what it's doing:
 - Alerts skip the agent you're looking at, and stay quiet while you're typing on the Mac (last minute). "Done"
   only pings for turns longer than 30 s. The Mac decides (`src/alerts.rs`), the same way for every device.
   **Notifications** in a session's `⋯` menu turns them off for that session (on this device).
-- Everything a device does (answers, messages, stops, mode changes, photos sent, sessions ended) is logged in `~/.rt/audit.log`.
+- Everything a device does (answers, messages, stops, mode changes, photos sent, sessions ended, files downloaded) is logged in `~/.rt/audit.log`.
 - `rt ls` has a CLAUDE column (`NEEDS YOU 12s`, `working 2m`, `done 5m`); `rt status` says whether the hooks are installed.
 - The list updates by itself within a second (the server pushes changes). Alerts only work while the page is
   open. The iPhone app also notifies while it is in the background, as long as Claude works in a session you
@@ -238,19 +248,20 @@ Binary: ~1.4 MB (the web page and xterm.js are built in). `rt hook` takes a few 
   `ACORN=…/acorn/dist/acorn.js node web/safari12-check.mjs` (ES2019 syntax only, no newer APIs in the page's own
   code, no CSS Safari 12 drops). `web/compat.js` holds the polyfills; xterm.js is served from
   `web/vendor/safari12/` (`web/vendor/downlevel.sh`). Details: `docs/IOS-APP.md`.
-- `cargo test` runs 61 tests (≈40 s; sessions use `/bin/dash`, see below): 31 unit tests (SHA-1/base64 both ways/WebSocket framing, JSON, host names, pairing
-  codes, QR, hook summaries, choice-menu detection, settings install/uninstall incl. the photo rule, and the transcript reader on
-  real recorded transcripts in `tests/fixtures/`), 11 end-to-end tests of the local
+- `cargo test` runs 76 tests (≈40 s; sessions use `/bin/dash`, see below): 45 unit tests (SHA-1/base64 both ways/WebSocket framing, JSON, host names, pairing
+  codes, QR, hook summaries, choice-menu detection, settings install/uninstall incl. the photo rule, the transcript reader on
+  real recorded transcripts in `tests/fixtures/`, and the file browser's folder, paths and listings), 11 end-to-end tests of the local
   core (real PTYs, resize, idle/busy window close, snapshots, lagging client, `rt ls | head` ends quietly, Claude
   Code's session markers not inherited), 5 of the Claude support (hook
-  events → states, screen double-check, `rt hook` silent and harmless, `rt claude install/uninstall`), and 12 of
+  events → states, screen double-check, `rt hook` silent and harmless, `rt claude install/uninstall`), and 15 of
   remote access (on/off and port closed, the page and its headers, DNS rebinding refused, origin check, pairing
   incl. lockout, a phone-like client attaching, typing, resizing, background, `forget`, a session started from
   the phone, auto-off, changing the time limit from the phone and the Mac, Claude states pushed to the page,
   answering and talking to Claude from the page, the Agent tab following a transcript: pushes, step details,
   `/clear`, past conversations, load earlier, paths outside Claude's folder refused, the skills for the
   slash-command picker, photos: big ones from paired devices, private files, non-images refused, a week-old
-  photo deleted, no big messages before pairing).
+  photo deleted, no big messages before pairing, the app's file browser: the shell's folder after `cd`, downloads whole,
+  nothing outside the folder).
 - `RT_TRANSCRIPT=~/.claude/projects/<folder>/<id>.jsonl cargo test --release -- --ignored --nocapture real_transcript`
   reads a real transcript and prints how it went (speed, item kinds).
 - The tests run sessions with `/bin/dash`, not `/bin/sh` (bash 3.2 on macOS): bash crashed about once in 30 full

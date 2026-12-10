@@ -3,6 +3,7 @@
 #import <WebKit/WebKit.h>
 #import "AlertWatcher.h"
 #import "ConnectView.h"
+#import "FilesViewController.h"
 #import "ScannerViewController.h"
 #import "ServerAddress.h"
 #import "Theme.h"
@@ -94,7 +95,7 @@ static void *RTScrollContext = &RTScrollContext;
     config.dataDetectorTypes = WKDataDetectorTypeNone;
     config.applicationNameForUserAgent = @"Mobile/15E148 rtapp/1.0";
 
-    NSString *features = [NSString stringWithFormat:@"window.rtApp = { scan: %@, notify: true };",
+    NSString *features = [NSString stringWithFormat:@"window.rtApp = { scan: %@, notify: true, files: true };",
                                                     [ScannerViewController isAvailable] ? @"true" : @"false"];
     NSString *bridgePath = [NSBundle.mainBundle pathForResource:@"bridge" ofType:@"js"];
     NSString *bridge = bridgePath ? [NSString stringWithContentsOfFile:bridgePath encoding:NSUTF8StringEncoding error:NULL] : nil;
@@ -414,6 +415,22 @@ static void *RTScrollContext = &RTScrollContext;
     [self presentViewController:scanner animated:YES completion:nil];
 }
 
+- (void)openFiles:(NSString *)session {
+    NSString *token = [NSUserDefaults.standardUserDefaults stringForKey:RTTokenKey];
+    NSArray<NSString *> *parts = [session componentsSeparatedByString:@"@"];
+    NSCharacterSet *other = NSCharacterSet.decimalDigitCharacterSet.invertedSet;
+    BOOL valid = parts.count == 2 && parts[0].length > 0 && parts[1].length > 0 &&
+                 [parts[0] rangeOfCharacterFromSet:other].location == NSNotFound &&
+                 [parts[1] rangeOfCharacterFromSet:other].location == NSNotFound;
+    NSURL *page = self.webView.URL;
+    if (token.length == 0 || !valid || page == nil) {
+        return;
+    }
+    [self.view endEditing:YES];
+    UIViewController *browser = [FilesViewController browserForServer:[ServerAddress originOf:page] token:token session:session];
+    [self presentViewController:browser animated:YES completion:nil];
+}
+
 - (void)reload {
     if (self.server != nil) {
         [self loadMac];
@@ -476,6 +493,8 @@ static void *RTScrollContext = &RTScrollContext;
         self.alerts.muted = muted;
     } else if ([kind isEqualToString:@"scan"] && fromMac && self.presentedViewController == nil && [ScannerViewController isAvailable]) {
         [self scan];
+    } else if ([kind isEqualToString:@"files"] && fromMac && self.presentedViewController == nil) {
+        [self openFiles:text];
     } else if ([kind isEqualToString:@"load"]) {
         self.pageLoaded = YES;
         [self tellPageAboutKeyboard];

@@ -740,6 +740,88 @@ fn claude_alerts_reach_the_pages_and_the_polling_app() {
 }
 
 #[test]
+fn the_app_browses_and_downloads_the_files_of_a_sessions_folder() {
+    let env = TestEnv::new("remote-files");
+    let proj = env.home.join("proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(proj.join("notes é.md"), "# hello\n").unwrap();
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(proj.join("src/data.bin"), &data).unwrap();
+    fs::write(proj.join(".env"), "X=1\n").unwrap();
+    fs::write(env.home.join("secret.txt"), "no\n").unwrap();
+    std::os::unix::fs::symlink(env.home.join("secret.txt"), proj.join("escape")).unwrap();
+
+    let remote = Remote::on(&env, &[]);
+    let (mut ws, token) = remote.pair("Phone");
+    ws.text("new 24 80"); // starts in the home folder
+    ws.expect("attached");
+    ws.input("cd proj; echo in-$((40+2))\r");
+    ws.wait_output("in-42");
+    let end = Instant::now() + TIMEOUT;
+    let list = loop {
+        ws.text("list");
+        let list = ws.expect("sessions");
+        if list.contains(r#"{"id":1,"#) {
+            break list;
+        }
+        assert!(Instant::now() < end, "session 1 never listed: {list}");
+    };
+    let created = num_field(&list[list.find(r#"{"id":1,"#).unwrap()..], "created").unwrap();
+    let key = format!("1@{created}");
+    let (port, host) = (remote.port, remote.host());
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    let get = |path: &str| {
+        let (status, head, body) = http_get_with(port, &host, path, &auth);
+        (status, head, body)
+    };
+
+    assert!(http_get(port, &host, &format!("/files/{key}/")).0.contains(" 401 "), "the device token is required");
+    // The folder the shell is in now (it followed `cd`), hidden files included, links out of it left out.
+    let (status, head, body) = get(&format!("/files/{key}"));
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert!(status.contains(" 200 ") && head.contains("Cache-Control: no-store"), "{head}");
+    assert!(body.starts_with(r#"{"path":"~/proj","total":3,"entries":["#), "{body}");
+    for part in [r#"{"name":"src","dir":true,"size":0,"mtime":"#, r#"{"name":"notes é.md","dir":false,"size":8,"#, r#"{"name":".env","#] {
+        assert!(body.contains(part), "{part} in {body}");
+    }
+    assert!(!body.contains("escape"), "{body}");
+    let (_, _, sub) = get(&format!("/files/{key}/src/"));
+    assert!(String::from_utf8_lossy(&sub).starts_with(r#"{"path":"~/proj/src","total":1,"#));
+
+    // A file, whole, and never shown as a page.
+    let (status, head, got) = get(&format!("/file/{key}/src/data.bin"));
+    assert!(status.contains(" 200 ") && head.contains("Content-Length: 300000\r\n"), "{head}");
+    for h in ["Content-Type: application/octet-stream", "Content-Disposition: attachment", "Content-Security-Policy: sandbox", "no-store"] {
+        assert!(head.contains(h), "{h} in {head}");
+    }
+    assert!(got == data, "the file arrives whole");
+    let (status, _, got) = get(&format!("/file/{key}/notes%20%C3%A9.md"));
+    assert!(status.contains(" 200 ") && got == b"# hello\n", "{status}");
+
+    // Nothing outside the folder, nothing that isn't a file, nothing from a session since replaced.
+    for (path, why) in [
+        (format!("/file/{key}/../secret.txt"), "inside the session's folder"),
+        (format!("/file/{key}/src/%2E%2E/%2E%2E/secret.txt"), "inside the session's folder"),
+        (format!("/file/{key}/escape"), "outside the session's folder"),
+        (format!("/file/{key}/src"), "a folder"),
+        (format!("/files/{key}/notes%20%C3%A9.md"), "not a folder"),
+        (format!("/file/{key}/nope"), "isn't there anymore"),
+        (format!("/file/{key}/%ZZ"), "isn't valid"),
+        (format!("/files/1@{}/", created + 1), "ended"),
+        ("/files/1/".to_string(), "isn't known"),
+    ] {
+        let (status, _, body) = get(&path);
+        let body = String::from_utf8_lossy(&body);
+        assert!(status.contains(" 404 ") && body.contains(why), "{path}: {status} {body}");
+    }
+    let audit = fs::read_to_string(env.paths.audit_log()).unwrap();
+    assert!(audit.contains("\tPhone\t1\tfile\t~/proj/src/data.bin\n"), "{audit}");
+    assert_eq!(audit.matches("\tfile\t").count(), 2, "downloads only: {audit}");
+    ws.input("exit\r");
+    ws.expect("exit");
+}
+
+#[test]
 fn a_device_ends_one_session_only() {
     let env = TestEnv::new("remote-kill");
     let remote = Remote::on(&env, &[]);

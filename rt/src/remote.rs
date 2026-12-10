@@ -306,6 +306,20 @@ pub struct Urls {
     pub on_lan: bool,
 }
 
+/// Every address a device can reach this server by: the Bonjour name, then each Wi-Fi/Ethernet
+/// IPv4 address (link-local ones left out), as `host:port`. The iPhone app keeps them and tries
+/// the others when one doesn't answer: a `.local` name doesn't resolve through a VPN.
+pub fn mac_addresses(port: u16) -> Vec<String> {
+    let mut out: Vec<String> = bonjour_name().into_iter().map(|n| format!("{n}:{port}")).collect();
+    for (a, _) in lan_interfaces() {
+        let addr = format!("{a}:{port}");
+        if !a.is_link_local() && !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
 pub fn urls(port: u16) -> Urls {
     let ip = lan_interfaces().first().map(|(a, _)| format!("http://{a}:{port}"));
     let main = bonjour_name().map(|n| format!("http://{n}:{port}")).or_else(|| ip.clone()).unwrap_or(format!("http://localhost:{port}"));
@@ -1008,11 +1022,13 @@ impl Conn {
         self.ctx.write_state();
         log!("device '{name}' connected from {}", self.peer);
         let host = bonjour_name().unwrap_or_default();
+        let addrs: Vec<String> = mac_addresses(self.ctx.port).iter().map(|a| json_str(a)).collect();
         self.send(&format!(
-            r#"{{"t":"ready","device":{},"host":{},"now":{}}}"#,
+            r#"{{"t":"ready","device":{},"host":{},"now":{},"addrs":[{}]}}"#,
             json_str(&name),
             json_str(host.trim_end_matches(".local")),
-            now()
+            now(),
+            addrs.join(",")
         ))?;
         self.device = Some(name);
         // Push the session list (with Claude states) whenever it changes, so the page shows

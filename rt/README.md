@@ -86,6 +86,11 @@ From then on, just open the address (bookmark it, or *Share > Add to Home Screen
   forget this device; with a terminal, the text size; in a Claude session, its notifications (on/off); in
   any session, **End this session…** (asks first; ends that session only, like `rt kill`).
 
+**Over a VPN** (e.g. OpenVPN to your router, with a route to this Mac): use the Mac's IP address
+(`rt remote on` prints it), not `<mac>.local`. Bonjour names only resolve on the home network. The
+iPhone app learns the Mac's addresses when it connects at home and tries the IP by itself when the
+`.local` name doesn't answer. Reserve the Mac's IP in your router so it doesn't change.
+
 **Screen size**: while the page is in front, the session uses the smallest screen (so the Mac window may
 show a narrower session). When the phone locks or you switch app, the Mac gets its full size back. Closing the
 Mac window of an idle shell still ends that session, even if a phone is watching it.

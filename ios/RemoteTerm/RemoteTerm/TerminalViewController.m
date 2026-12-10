@@ -9,8 +9,13 @@
 #import "WKWebView+RTKeyboard.h"
 
 static NSString *const RTServerKey = @"server";
+static NSString *const RTAlternatesKey = @"alternates";
+static NSString *const RTWorkingKey = @"working";
+static NSString *const RTTokenKey = @"token";
 static NSString *const RTBridgeName = @"rt";
 static NSTimeInterval const RTLoadTimeout = 12;
+static NSTimeInterval const RTQuickTimeout = 6;
+static NSUInteger const RTMaxAlternates = 8;
 static void *RTScrollContext = &RTScrollContext;
 
 @interface RTScriptProxy : NSObject <WKScriptMessageHandler>
@@ -34,6 +39,10 @@ static void *RTScrollContext = &RTScrollContext;
 @property (nonatomic, strong) UIView *banner;
 @property (nonatomic, strong) UILabel *bannerLabel;
 @property (nonatomic, strong) NSURL *server;
+@property (nonatomic, strong) NSURL *current;
+@property (nonatomic, copy) NSArray<NSURL *> *untried;
+@property (nonatomic, copy) NSArray<NSURL *> *tried;
+@property (nonatomic, copy) NSArray<NSString *> *baseSources;
 @property (nonatomic) CGRect keyboardFrame;
 @property (nonatomic) BOOL pageLoaded;
 @property (nonatomic, strong) NSDate *lastCrash;
@@ -69,9 +78,11 @@ static void *RTScrollContext = &RTScrollContext;
 
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:RTServerKey];
     NSURL *url = saved.length ? [ServerAddress URLFromInput:saved] : nil;
-    if (url != nil) {
+    if (url != nil && url.path.length > 1) {
+        [self connectToURL:url];
+    } else if (url != nil) {
         self.server = [ServerAddress originOf:url];
-        [self load:url];
+        [self loadMac];
     } else {
         [self showConnect:nil error:NO];
     }
@@ -85,16 +96,11 @@ static void *RTScrollContext = &RTScrollContext;
 
     NSString *features = [NSString stringWithFormat:@"window.rtApp = { scan: %@, notify: true };",
                                                     [ScannerViewController isAvailable] ? @"true" : @"false"];
-    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:features
-                                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                                                                    forMainFrameOnly:YES]];
     NSString *bridgePath = [NSBundle.mainBundle pathForResource:@"bridge" ofType:@"js"];
     NSString *bridge = bridgePath ? [NSString stringWithContentsOfFile:bridgePath encoding:NSUTF8StringEncoding error:NULL] : nil;
-    if (bridge != nil) {
-        WKUserScript *script = [[WKUserScript alloc] initWithSource:bridge
-                                                      injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                                                   forMainFrameOnly:YES];
-        [config.userContentController addUserScript:script];
+    self.baseSources = bridge != nil ? @[features, bridge] : @[features];
+    for (NSString *source in self.baseSources) {
+        [config.userContentController addUserScript:[self documentStartScript:source]];
     }
     RTScriptProxy *proxy = [[RTScriptProxy alloc] init];
     proxy.target = self;
@@ -237,15 +243,134 @@ static void *RTScrollContext = &RTScrollContext;
 
 #pragma mark - Connecting
 
-- (void)load:(NSURL *)url {
+- (void)load:(NSURL *)url timeout:(NSTimeInterval)timeout {
     self.pageLoaded = NO;
     self.connectView.hidden = YES;
     [self hideBanner];
     [self.spinner startAnimating];
     NSURLRequest *request = [NSURLRequest requestWithURL:url
                                              cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                         timeoutInterval:RTLoadTimeout];
+                                         timeoutInterval:timeout];
     [self.webView loadRequest:request];
+}
+
+- (void)loadMac {
+    NSArray<NSURL *> *order = [self macOrigins];
+    if (order.count == 0) {
+        [self showConnect:nil error:NO];
+        return;
+    }
+    self.tried = @[];
+    self.untried = order;
+    [self loadNextAddress];
+}
+
+- (void)loadNextAddress {
+    NSURL *next = self.untried.firstObject;
+    self.untried = [self.untried subarrayWithRange:NSMakeRange(1, self.untried.count - 1)];
+    self.tried = [self.tried arrayByAddingObject:next];
+    self.current = next;
+    [self refreshUserScripts];
+    [self load:next timeout:self.untried.count > 0 ? RTQuickTimeout : RTLoadTimeout];
+}
+
+- (NSArray<NSURL *> *)macOrigins {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    NSString *working = [defaults stringForKey:RTWorkingKey];
+    if (working.length > 0) {
+        [candidates addObject:working];
+    }
+    if (self.server != nil) {
+        [candidates addObject:self.server.absoluteString];
+    }
+    for (id alternate in [defaults arrayForKey:RTAlternatesKey] ?: @[]) {
+        if ([alternate isKindOfClass:NSString.class]) {
+            [candidates addObject:alternate];
+        }
+    }
+    NSMutableArray<NSURL *> *order = [NSMutableArray array];
+    for (NSString *text in candidates) {
+        NSURL *url = [NSURL URLWithString:text];
+        if (url.host.length > 0 && ![self origin:url isIn:order]) {
+            [order addObject:[ServerAddress originOf:url]];
+        }
+    }
+    return order;
+}
+
+- (BOOL)origin:(NSURL *)url isIn:(NSArray<NSURL *> *)origins {
+    for (NSURL *origin in origins) {
+        if ([ServerAddress URL:url sharesOriginWith:origin]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (BOOL)isMacURL:(NSURL *)url {
+    if (url == nil) {
+        return NO;
+    }
+    if (self.current != nil && [ServerAddress URL:url sharesOriginWith:self.current]) {
+        return YES;
+    }
+    return [self origin:url isIn:[self macOrigins]];
+}
+
+- (void)rememberAddresses:(NSString *)json {
+    id list = [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data] options:0 error:NULL];
+    NSString *scheme = self.current.scheme ?: @"http";
+    NSMutableArray<NSString *> *keep = [NSMutableArray array];
+    for (id address in [list isKindOfClass:NSArray.class] ? list : @[]) {
+        if (![address isKindOfClass:NSString.class] || keep.count >= RTMaxAlternates) {
+            continue;
+        }
+        NSURL *origin = [ServerAddress originOfLocalAddress:address scheme:scheme];
+        if (origin != nil) {
+            [keep addObject:origin.absoluteString];
+        }
+    }
+    [NSUserDefaults.standardUserDefaults setObject:keep forKey:RTAlternatesKey];
+    [self refreshUserScripts];
+}
+
+- (void)forgetMac {
+    self.alerts.token = nil;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults removeObjectForKey:RTAlternatesKey];
+    [defaults removeObjectForKey:RTWorkingKey];
+    [defaults removeObjectForKey:RTTokenKey];
+}
+
+- (WKUserScript *)documentStartScript:(NSString *)source {
+    return [[WKUserScript alloc] initWithSource:source injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+}
+
+- (void)refreshUserScripts {
+    WKUserContentController *content = self.webView.configuration.userContentController;
+    [content removeAllUserScripts];
+    for (NSString *source in self.baseSources) {
+        [content addUserScript:[self documentStartScript:source]];
+    }
+    NSString *token = [NSUserDefaults.standardUserDefaults stringForKey:RTTokenKey];
+    NSMutableArray<NSString *> *origins = [NSMutableArray array];
+    for (NSURL *origin in [self macOrigins]) {
+        NSString *text = origin.absoluteString;
+        [origins addObject:[text hasSuffix:@"/"] ? [text substringToIndex:text.length - 1] : text];
+    }
+    if (token.length == 0 || origins.count == 0) {
+        return;
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"token" : token, @"origins" : origins} options:0 error:NULL];
+    NSString *json = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+    if (json == nil) {
+        return;
+    }
+    NSString *source = [NSString stringWithFormat:
+        @"(function (rt) { try { if (rt.origins.indexOf(location.origin) >= 0 && !localStorage.getItem('rt.token')) "
+        @"{ localStorage.setItem('rt.token', rt.token); } } catch (e) {} })(%@);", json];
+    [content addUserScript:[self documentStartScript:source]];
 }
 
 - (void)connectToInput:(NSString *)input {
@@ -259,12 +384,17 @@ static void *RTScrollContext = &RTScrollContext;
 
 - (void)connectToURL:(NSURL *)url {
     [self.view endEditing:YES];
-    if (self.server == nil || ![ServerAddress URL:url sharesOriginWith:self.server]) {
-        self.alerts.token = nil;
+    NSURL *origin = [ServerAddress originOf:url];
+    if (![self isMacURL:origin]) {
+        [self forgetMac];
     }
-    self.server = [ServerAddress originOf:url];
-    [NSUserDefaults.standardUserDefaults setObject:self.server.absoluteString forKey:RTServerKey];
-    [self load:url];
+    self.server = origin;
+    [NSUserDefaults.standardUserDefaults setObject:origin.absoluteString forKey:RTServerKey];
+    self.current = origin;
+    self.tried = @[origin];
+    self.untried = @[];
+    [self refreshUserScripts];
+    [self load:url timeout:RTLoadTimeout];
 }
 
 - (void)showConnect:(NSString *)message error:(BOOL)error {
@@ -286,7 +416,7 @@ static void *RTScrollContext = &RTScrollContext;
 
 - (void)reload {
     if (self.server != nil) {
-        [self load:self.server];
+        [self loadMac];
     }
 }
 
@@ -325,12 +455,16 @@ static void *RTScrollContext = &RTScrollContext;
     NSString *kind = [body[@"kind"] isKindOfClass:NSString.class] ? body[@"kind"] : @"";
     NSString *text = [body[@"message"] isKindOfClass:NSString.class] ? body[@"message"] : @"";
     NSURL *page = self.webView.URL;
-    BOOL fromMac = message.frameInfo.isMainFrame && page != nil && self.server != nil && [ServerAddress URL:page sharesOriginWith:self.server];
+    BOOL fromMac = message.frameInfo.isMainFrame && [self isMacURL:page];
     NSLog(@"page %@: %@", kind, [kind isEqualToString:@"auth"] ? @"(token)" : text);
     if ([kind isEqualToString:@"auth"] && fromMac && text.length > 0) {
-        self.alerts.server = self.server;
+        [NSUserDefaults.standardUserDefaults setObject:text forKey:RTTokenKey];
+        self.alerts.server = self.current ?: self.server;
         self.alerts.token = text;
         [self.alerts requestPermission];
+        [self refreshUserScripts];
+    } else if ([kind isEqualToString:@"addrs"] && fromMac) {
+        [self rememberAddresses:text];
     } else if ([kind isEqualToString:@"mute"] && fromMac) {
         id list = [NSJSONSerialization JSONObjectWithData:[text dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data] options:0 error:NULL];
         NSMutableSet *muted = [NSMutableSet set];
@@ -427,7 +561,7 @@ static void *RTScrollContext = &RTScrollContext;
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
-    if (local || (self.server != nil && [ServerAddress URL:url sharesOriginWith:self.server])) {
+    if (local || [self isMacURL:url]) {
         decisionHandler(WKNavigationActionPolicyAllow);
         return;
     }
@@ -463,6 +597,9 @@ static void *RTScrollContext = &RTScrollContext;
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
     if (webView == self.webView) {
         [self.spinner stopAnimating];
+        if (self.current != nil && [ServerAddress URL:webView.URL sharesOriginWith:self.current]) {
+            [NSUserDefaults.standardUserDefaults setObject:self.current.absoluteString forKey:RTWorkingKey];
+        }
     }
 }
 
@@ -480,7 +617,17 @@ static void *RTScrollContext = &RTScrollContext;
     if (webView != self.webView || cancelled || stoppedByPolicy) {
         return;
     }
-    NSString *where = self.server ? [ServerAddress displayName:self.server] : @"the Mac";
+    if (self.untried.count > 0) {
+        NSLog(@"%@ did not answer (%@), trying %@", [ServerAddress displayName:self.current], error.localizedDescription,
+              [ServerAddress displayName:self.untried.firstObject]);
+        [self loadNextAddress];
+        return;
+    }
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSURL *origin in self.tried.count ? self.tried : (self.server ? @[self.server] : @[])) {
+        [names addObject:[ServerAddress displayName:origin]];
+    }
+    NSString *where = names.count ? [names componentsJoinedByString:@" or "] : @"the Mac";
     [self showConnect:[NSString stringWithFormat:@"Could not reach %@: %@\nIs rt remote on, and is the iPhone on the same network?",
                                                  where, error.localizedDescription]
                 error:YES];

@@ -50,7 +50,12 @@ impl<'a> Remote<'a> {
         ws.text(&format!("pair {} {name}", self.pairing_code()));
         let paired = ws.expect("paired");
         let token = field(&paired, "token");
-        ws.expect("ready");
+        let ready = ws.expect("ready");
+        // The Mac's addresses, for the app to try another one when one doesn't answer.
+        assert!(ready.contains(r#""addrs":["#), "{ready}");
+        for addr in ready.split(r#""addrs":["#).nth(1).unwrap().split(']').next().unwrap().split(',').filter(|a| !a.is_empty()) {
+            assert!(addr.ends_with(&format!(":{}\"", self.port)) && !addr.contains("169.254."), "{addr} in {ready}");
+        }
         (ws, token)
     }
 }

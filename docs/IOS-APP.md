@@ -101,6 +101,29 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
   port 7681 is added when missing, and only the origin is saved (`server` in user defaults). The
   pairing code is used once and never stored; the page keeps its token in localStorage (persistent
   `WKWebsiteDataStore.defaultDataStore`).
+- **The Mac's other addresses** (2026-12-08, for the VPN): a `.local` name only resolves on the
+  home network, not through a VPN. After each authentication the page passes on the Mac's
+  addresses from the server's `ready` message (`addrs`: its Bonjour name and each Wi-Fi/Ethernet
+  IPv4, as `host:port`). The app keeps those that are `.local` names or private IPv4s (10/8,
+  172.16/12, 192.168/16, 100.64/10; at most 8; `alternates` in user defaults). It never keeps an
+  outside address, because it hands the token to them.
+  - **Order tried** at launch and on Reload: the address that answered last (`working`), then the
+    saved one, then the others. Each gets 6 s while others remain, and the last one 12 s.
+  - **The token travels with it**: localStorage belongs to one origin, so the app keeps a copy of
+    the device token (`token` in user defaults, the same protection as the page's own storage). A
+    document-start script writes it into the page's storage under the Mac's other origins when it
+    is missing there. Over the VPN the page at `192.168.1.30:7681` is already paired.
+  - **Changing Mac** (a connect or QR to an address that isn't one of this Mac's) forgets the
+    alternates, `working` and the token. An explicit connect tries that address only.
+  - **WebKit gotcha**: the token script changes with the token and the addresses, so the user
+    scripts are rebuilt (`removeAllUserScripts`, then new `WKUserScript`s from their source
+    text). Re-adding the *same* `WKUserScript` objects after `removeAllUserScripts` leaves them
+    inert: no `rtApp`, no bridge, not a single page message.
+  - **Checked in the simulator** (build-mac, 2026-12-08): pair through `my-mac.local:PORT`, then
+    launch with `-server http://192.168.1.99:PORT/ -working "" -alternates '("http://<Mac IP>:PORT/")'`
+    (launch arguments override user defaults). The unreachable address fails after 6 s, the IP
+    loads, and the page there is authenticated with the handed-over token (no new pairing in
+    `remote.log`).
 - **Navigation**: only the saved origin (and `about:`/`blob:`/`data:`) loads inside the app; any
   other link opens in Safari. `window.open` (xterm's link handler) goes through a throwaway popup
   web view so the URL can be caught and handed to Safari.
@@ -125,8 +148,10 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
     opens that session's peek sheet once it has the session list).
   - page → app (`webkit.messageHandlers.rt`, `{kind, message}`): `load`, `error`, `console` (bridge.js);
     `auth` (the device token, after each authentication), `mute` (JSON list of `"id@created"`),
-    `scan` (open the QR scanner) from app.js. The app accepts `auth`, `mute` and `scan` only from the
-    main frame of the saved Mac's origin, never logs the token, and forgets it when you change Mac.
+    `addrs` (JSON list of the Mac's `host:port` addresses), `scan` (open the QR scanner) from app.js.
+    The app accepts `auth`, `mute`, `addrs` and `scan` only from the main frame of one of the Mac's
+    origins (the saved one, the one loaded, or a kept alternate), never logs the token, and forgets
+    it when you change Mac.
 - **Notifications**: the Mac decides what is worth an alert (`rt/src/alerts.rs`: needs you, error,
   done after a turn of 30 s or more, nothing while someone types on the Mac) and pushes it to the
   page, which shows its banner. In the background the page is suspended, so `AlertWatcher` asks

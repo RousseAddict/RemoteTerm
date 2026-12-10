@@ -240,6 +240,7 @@ function onMessage(m) {
       state.skew = m.now ? m.now - Date.now() / 1000 : 0;
       tellApp('auth', state.token);
       tellApp('mute', JSON.stringify([...muted]));
+      if (m.addrs) tellApp('addrs', JSON.stringify(m.addrs)); // the app tries the others when one doesn't answer (VPN)
       setConn('up');
       if (state.agent) state.agent.stale = true; // the server forgot our view: ask again
       state.agentAsked = null;

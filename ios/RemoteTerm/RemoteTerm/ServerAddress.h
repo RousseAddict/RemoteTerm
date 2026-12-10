@@ -10,6 +10,8 @@ extern const NSInteger RTDefaultPort;
 + (NSURL *)originOf:(NSURL *)url;
 + (BOOL)URL:(NSURL *)url sharesOriginWith:(NSURL *)origin;
 + (NSString *)displayName:(NSURL *)url;
++ (nullable NSURL *)originOfLocalAddress:(NSString *)address scheme:(NSString *)scheme;
++ (BOOL)isLocalHost:(NSString *)host;
 
 @end
 

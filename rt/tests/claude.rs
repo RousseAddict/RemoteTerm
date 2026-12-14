@@ -143,6 +143,28 @@ fn a_turn_interrupted_without_hooks_settles_to_idle() {
 }
 
 #[test]
+fn claude_stays_working_on_a_phone_sized_screen() {
+    // The phone sets the size: Claude's status bar is cut before "esc to interrupt", its spinner tells.
+    let env = TestEnv::new("hook-narrow");
+    let mut a = Conn::attach(&env, env.req(true, "", 24, 45));
+    let shown = env.home.join("busy.txt");
+    fs::write(&shown, "\x1b[2J\x1b[H✻ Mulling… (thinking)\n\n❯ \n  ⏵⏵ auto mode on (shift+tab to cycle) · e…\n").unwrap();
+    a.send(&format!("cat '{}'; cat\n", shown.display()));
+    a.wait_for("Mulling…");
+    hook(&env, "1", r#"{"hook_event_name":"UserPromptSubmit","prompt":"x"}"#);
+    thread::sleep(Duration::from_secs(4)); // past the 3 s after which the screen decides
+    let screen = String::from_utf8_lossy(&env.rt(&["screen", "1"]).stdout).into_owned();
+    assert!(screen.starts_with("✻ Mulling…") && !screen.contains("to interrupt"), "{screen}");
+    assert_eq!(state_of(&env, "1"), "working");
+    // The turn ends without a hook (interrupted): the spinner is gone, Claude is ready.
+    a.send("\x1b[2J\x1b[H\u{273b} Worked for 4s\n");
+    env.wait_until("working -> idle once the spinner is gone", || state_of(&env, "1") == "idle");
+    a.send("\x04");
+    a.send("exit\n");
+    a.out.wait_closed();
+}
+
+#[test]
 fn claude_install_and_uninstall_edit_only_rts_hooks() {
     let env = TestEnv::new("hook-install");
     let settings = env.home.join(".claude").join("settings.json");

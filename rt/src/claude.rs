@@ -160,9 +160,24 @@ pub fn shows_choice_menu(screen: &str) -> bool {
     })
 }
 
-/// True if Claude's status line says it is busy ("… esc to interrupt").
+/// True if Claude is busy: "esc to interrupt" in its status bar, or its spinner line. A narrow
+/// screen (the phone sets the size) cuts the status bar to "· e…", so the spinner counts too.
 pub fn shows_busy(screen: &str) -> bool {
-    screen.contains("to interrupt")
+    screen.contains("to interrupt") || screen.lines().any(is_spinner)
+}
+
+/// Claude's spinner line, at the left edge: "✶ Envisioning… (37s · ↓ 3.0k tokens)", "✻ Mulling…",
+/// "✻ Compacting conversation…". A finished turn reads "✻ Sautéed for 1m 59s" (no "…" after
+/// words only), and Claude's replies and tool output are indented, so they never match.
+fn is_spinner(line: &str) -> bool {
+    let mut chars = line.chars();
+    if !matches!(chars.next(), Some('·' | '✢' | '✳' | '✶' | '✻' | '✽' | '*')) || chars.next() != Some(' ') {
+        return false;
+    }
+    let rest = chars.as_str();
+    let label = rest.split(" (").next().unwrap_or("").trim_end();
+    let Some(words) = label.strip_suffix('…') else { return false };
+    words.chars().next().is_some_and(char::is_alphabetic) && words.chars().all(|c| c.is_alphabetic() || c == ' ')
 }
 
 /// One of Claude's choice menus as shown on screen: the options and a signature of them. An
@@ -520,6 +535,19 @@ mod tests {
         assert!(shows_choice_menu(dialog));
         assert!(!shows_choice_menu("Steps:\n1. Install\n2. Test\n❯ Create a file five.txt\n"), "plain lists and the prompt are not menus");
         assert!(shows_busy("✻ Thinking… (3s · esc to interrupt)"));
+    }
+
+    #[test]
+    fn busy_detection_survives_a_narrow_screen() {
+        let phone = "✻ Mulling… (thinking with xhigh effort)\n\n─────\n❯ \n─────\n  ⏵⏵ auto mode on (shift+tab to cycle) · e…\n";
+        assert!(shows_busy(phone), "the status bar is cut before \"esc to interrupt\"");
+        assert!(shows_busy("✶ Envisioning… (37s · ↓ 3.0k tokens · thought for 2s)\n"));
+        assert!(shows_busy("✢ Compacting conversation…\n"));
+        assert!(shows_busy("· Envisioni…\n"), "the verb itself cut short");
+        assert!(!shows_busy("✻ Sautéed for 1m 59s · done 11:45 PM\n❯ \n  ⏵⏵ auto mode on (shift+tab to cycle)\n"), "a finished turn");
+        assert!(!shows_busy("✻ Worked for 1m…\n"), "a finished turn cut short");
+        assert!(!shows_busy("⏺ Done.\n  ✻ Mulling… (thinking)\n"), "quoted in Claude's reply (indented)");
+        assert!(!shows_busy("※ recap: Next, tick App Privacy…\n"));
     }
 
     #[test]

@@ -218,7 +218,7 @@ fn on_hook(sess: &Session, ev: &proto::HookEvent) {
 
 /// Safety net for the hooks, which don't report everything (a permission answered "no" with Esc,
 /// an interrupted turn, Claude exiting without SessionEnd). A few seconds after the last event,
-/// the screen decides: a choice menu = needs you, "esc to interrupt" = working, neither = idle;
+/// the screen decides: a choice menu = needs you, the spinner or "esc to interrupt" = working, neither = idle;
 /// and the shell back at its prompt = Claude is gone.
 fn check_claude(sess: &Session) {
     let mut slot = lock(&sess.claude);

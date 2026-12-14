@@ -196,8 +196,8 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   transcript in the remote server process (never the daemon), only files under `~/.claude/projects` (or
   `$CLAUDE_CONFIG_DIR`); step outputs and file text reach your paired devices only when you tap a step.
 - Hooks don't report everything (answering **No** with Esc, an interrupted turn, Claude killed): a few seconds
-  after the last event rt double-checks Claude's screen (its choice menu `❯ 1.`, its "esc to interrupt" status)
-  and corrects the state.
+  after the last event rt double-checks Claude's screen (its choice menu `❯ 1.`, its "esc to interrupt" status
+  or its spinner line, which still shows when a phone-sized screen cuts that status) and corrects the state.
 - `rt claude uninstall` removes exactly what install added. Claude sessions started before `install`, or running
   under a daemon started before this version, don't report until restarted.
 
@@ -253,12 +253,12 @@ Binary: ~1.4 MB (the web page and xterm.js are built in). `rt hook` takes a few 
   `ACORN=…/acorn/dist/acorn.js node web/safari12-check.mjs` (ES2019 syntax only, no newer APIs in the page's own
   code, no CSS Safari 12 drops). `web/compat.js` holds the polyfills; xterm.js is served from
   `web/vendor/safari12/` (`web/vendor/downlevel.sh`). Details: `docs/IOS-APP.md`.
-- `cargo test` runs 77 tests (≈40 s; sessions use `/bin/dash`, see below): 45 unit tests (SHA-1/base64 both ways/WebSocket framing, JSON, host names, pairing
-  codes, QR, hook summaries, choice-menu detection, settings install/uninstall incl. the photo rule, the transcript reader on
+- `cargo test` runs 79 tests (≈40 s; sessions use `/bin/dash`, see below): 46 unit tests (SHA-1/base64 both ways/WebSocket framing, JSON, host names, pairing
+  codes, QR, hook summaries, choice-menu and busy detection, settings install/uninstall incl. the photo rule, the transcript reader on
   real recorded transcripts in `tests/fixtures/`, and the file browser's folder, paths and listings), 11 end-to-end tests of the local
   core (real PTYs, resize, idle/busy window close, snapshots, lagging client, `rt ls | head` ends quietly, Claude
-  Code's session markers not inherited), 5 of the Claude support (hook
-  events → states, screen double-check, `rt hook` silent and harmless, `rt claude install/uninstall`), and 16 of
+  Code's session markers not inherited), 6 of the Claude support (hook
+  events → states, screen double-check incl. a phone-sized screen, `rt hook` silent and harmless, `rt claude install/uninstall`), and 16 of
   remote access (on/off and port closed, the page and its headers, DNS rebinding refused, origin check, pairing
   incl. lockout, a phone-like client attaching, typing, resizing, background, `forget`, a session started from
   the phone, auto-off, changing the time limit from the phone and the Mac, Claude states pushed to the page,

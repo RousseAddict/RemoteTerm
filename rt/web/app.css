@@ -186,6 +186,16 @@ main { flex: 1; min-height: 0; position: relative; }
 /* Agents home */
 #summary { position: -webkit-sticky; position: sticky; top: 0; z-index: 2; padding: 10px 16px; font-weight: 600; font-size: 14px; color: var(--muted); background: var(--bg); border-bottom: 1px solid var(--line); }
 #summary.attn { color: var(--warn); }
+/* Reorder mode: the bar replaces the summary, cards don't open, each moves by its grip */
+#arrange { position: -webkit-sticky; position: sticky; top: 0; z-index: 4; display: flex; align-items: center; gap: 8px; padding: 6px 12px 6px 16px; font-size: 14px; color: var(--muted); background: var(--bg); border-bottom: 1px solid var(--line); }
+#arrange span { flex: 1; min-width: 0; }
+#arrange button { border: 1px solid var(--line); border-radius: 8px; background: var(--raise); color: var(--text); padding: 5px 12px; font-size: 14px; }
+#arrange #arrange-done { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+#sessions.reorder li[data-key] { position: relative; }
+#sessions.reorder .agent, #sessions.reorder .session { pointer-events: none; padding-right: 48px; }
+.grip { position: absolute; top: 0; right: 0; bottom: 0; width: 48px; display: flex; align-items: center; justify-content: center; color: var(--muted); touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+#sessions li.dragging { z-index: 3; }
+#sessions li.dragging .agent, #sessions li.dragging .session { background: var(--raise); border-color: var(--accent); box-shadow: 0 8px 24px #0009; }
 #sessions li.section { list-style: none; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; margin: 10px 4px 0; }
 .agent.st-needs, .agent.st-error { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn) inset; }
 .agent.st-error { border-color: var(--bad); box-shadow: 0 0 0 1px var(--bad) inset; }
@@ -410,6 +420,9 @@ pre.diff .ctx { display: block; color: var(--muted); }
 @media (max-width: 359px) {
   #back[hidden] + #title { margin-left: 6px; }
   #summary { padding: 8px 12px; }
+  #arrange { padding: 4px 8px 4px 12px; }
+  #sessions.reorder .agent, #sessions.reorder .session { padding-right: 44px; }
+  .grip { width: 44px; }
   #sessions { padding: 8px 8px 0; gap: 8px; }
   #sessions li.section { margin: 6px 4px 0; }
   .session, .agent { padding: 9px 10px; }

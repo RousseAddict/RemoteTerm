@@ -50,6 +50,7 @@
 
     <section id="view-list" class="view" hidden>
       <div id="summary" role="status"></div>
+      <div id="arrange" hidden><span>Drag to reorder</span><button id="arrange-auto" type="button">By status</button><button id="arrange-done" type="button">Done</button></div>
       <ul id="sessions" aria-label="Agents and terminals"></ul>
       <p id="empty" class="msg center" hidden>No sessions yet. Start one here, or open a Terminal window on the Mac.</p>
       <div class="actions"><button id="new" class="primary">New session</button></div>
@@ -197,6 +198,7 @@
     <div class="menu-row" data-in="term"><span>Text size</span><span><button id="font-down" aria-label="Smaller text">A−</button><button id="font-up" aria-label="Larger text">A+</button></span></div>
     <button id="menu-files" class="menu-item plain" data-in="files">Files…</button>
     <button id="menu-kill" class="menu-item" data-in="session">End this session…</button>
+    <button id="menu-reorder" class="menu-item plain" data-in="reorder">Reorder sessions</button>
     <button id="menu-forget" class="menu-item" data-in="main">Forget this device…</button>
     <p class="menu-note" id="menu-device" data-in="main"></p>
   </div>

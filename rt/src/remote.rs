@@ -66,6 +66,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const PUSH_EVERY: Duration = Duration::from_secs(1);
 /// Longest wait of `GET /alerts/N` (the iPhone app polls it while in the background).
 const ALERTS_WAIT: Duration = Duration::from_secs(25);
+/// Most sessions an arranged order keeps.
+const MAX_ORDER: usize = 500;
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -1011,6 +1013,12 @@ impl Conn {
                 let created = words.next().unwrap_or("").to_string();
                 self.kill(&id, &created)
             }
+            // `order KEY…` (ID@CREATED): the list as arranged on a device, shared by all of them;
+            // no key goes back to the order by status.
+            "order" => {
+                let keys: Vec<&str> = words.filter(|k| is_session_key(k)).take(MAX_ORDER).collect();
+                self.save_order(&keys)
+            }
             // Agent tab: a Claude session's transcript as a timeline.
             "agent" => {
                 let id = words.next().unwrap_or("").to_string();
@@ -1344,6 +1352,20 @@ impl Conn {
         }
     }
 
+    /// Every page gets the new order with its next session list (within PUSH_EVERY).
+    fn save_order(&mut self, keys: &[&str]) -> io::Result<()> {
+        let path = self.ctx.paths.remote_order();
+        let tmp = path.with_extension("order.tmp");
+        let body: String = keys.iter().map(|k| format!("{k}\n")).collect();
+        match fs::write(&tmp, body).and_then(|_| fs::rename(&tmp, &path)) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                log!("cannot write {}: {e}", path.display());
+                self.send_error("The order couldn't be saved on the Mac.")
+            }
+        }
+    }
+
     fn attach(&mut self, create: bool, target: &str, rows: u16, cols: u16) -> io::Result<()> {
         self.detach();
         let paths = &self.ctx.paths;
@@ -1449,11 +1471,9 @@ fn sessions_json(paths: &Paths) -> String {
     let n = |v: Option<&&str>| v.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let mac_input = reply.lines().next().and_then(|l| l.split('\t').nth(3)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     let now = now();
-    let items: Vec<String> = reply
-        .lines()
-        .filter_map(|l| l.strip_prefix("session\t"))
-        .map(|l| l.split('\t').collect::<Vec<_>>())
-        .filter(|f| f.len() >= 7)
+    let rows: Vec<Vec<&str>> = reply.lines().filter_map(|l| l.strip_prefix("session\t")).map(|l| l.split('\t').collect()).filter(|f: &Vec<&str>| f.len() >= 7).collect();
+    let items: Vec<String> = rows
+        .iter()
         .map(|f| {
             let (cols, rows) = f[3].split_once('x').unwrap_or(("0", "0"));
             let cwd = match f[5].strip_prefix(&home) {
@@ -1494,7 +1514,17 @@ fn sessions_json(paths: &Paths) -> String {
         })
         .collect();
     let until = read_until(paths).map(|t| t.to_string()).unwrap_or_else(|| "null".into());
-    format!(r#"{{"t":"sessions","mac_input":{mac_input},"until":{until},"list":[{}]}}"#, items.join(","))
+    // The arranged order, without the sessions that ended since.
+    let live: Vec<String> = rows.iter().filter_map(|f| f.get(9).map(|created| format!("{}@{created}", f[0]))).collect();
+    let saved = fs::read_to_string(paths.remote_order()).unwrap_or_default();
+    let order: Vec<String> = saved.lines().filter(|k| live.iter().any(|l| l == k)).map(json_str).collect();
+    format!(r#"{{"t":"sessions","mac_input":{mac_input},"until":{until},"order":[{}],"list":[{}]}}"#, order.join(","), items.join(","))
+}
+
+/// `ID@CREATED`, the key a page gives a session (numbers are reused, creation times are not).
+fn is_session_key(k: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit());
+    k.split_once('@').is_some_and(|(id, created)| digits(id) && digits(created))
 }
 
 /// Session → page: output as binary frames, size and exit as JSON.

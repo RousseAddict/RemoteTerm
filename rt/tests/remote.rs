@@ -858,6 +858,55 @@ fn a_device_ends_one_session_only() {
 }
 
 #[test]
+fn the_session_order_arranged_on_a_device_is_shared() {
+    let env = TestEnv::new("remote-order");
+    let remote = Remote::on(&env, &[]);
+    let (mut ws, _) = remote.pair("Phone");
+    ws.text("new 24 80");
+    ws.expect("attached");
+    ws.text("new 24 80");
+    ws.expect("attached");
+    let end = Instant::now() + TIMEOUT;
+    let list = loop {
+        ws.text("list");
+        let list = ws.expect("sessions");
+        if list.contains(r#"{"id":2,"#) {
+            break list;
+        }
+        assert!(Instant::now() < end, "session 2 never listed: {list}");
+    };
+    assert!(list.contains(r#""order":[]"#), "nothing arranged yet: {list}");
+    let created = |id: u32| num_field(&list[list.find(&format!(r#"{{"id":{id},"#)).unwrap()..], "created").unwrap();
+    let (one, two) = (format!("1@{}", created(1)), format!("2@{}", created(2)));
+
+    // Malformed keys are dropped; a session that isn't there stays out of the list.
+    ws.text(&format!("order {two} {one} 9@5 bogus 1@x @3"));
+    let arranged = format!(r#""order":["{two}","{one}"]"#);
+    let pushed = |ws: &mut Ws, want: &str| {
+        let end = Instant::now() + TIMEOUT;
+        loop {
+            let list = ws.expect("sessions");
+            if list.contains(want) {
+                return;
+            }
+            assert!(Instant::now() < end, "never pushed {want}: {list}");
+        }
+    };
+    pushed(&mut ws, &arranged);
+    assert_eq!(fs::read_to_string(env.paths.remote_order()).unwrap(), format!("{two}\n{one}\n9@5\n"));
+
+    // Another device gets the same order.
+    assert!(env.rt(&["remote", "pair"]).status.success());
+    let (mut other, _) = remote.pair("iPad");
+    pushed(&mut other, &arranged);
+
+    // No key: back to the order by status, for everyone.
+    ws.text("order");
+    pushed(&mut other, r#""order":[]"#);
+    assert_eq!(fs::read_to_string(env.paths.remote_order()).unwrap(), "");
+}
+
+#[test]
 fn a_device_answers_and_talks_to_claude_without_opening_the_terminal() {
     let env = TestEnv::new("remote-answer");
     let mut mac = Conn::attach(&env, env.req(true, "", 24, 80));

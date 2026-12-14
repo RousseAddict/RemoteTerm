@@ -1,6 +1,6 @@
 // rt remote page: pair once, list sessions, attach to one with xterm.js.
 // Protocol (WebSocket /ws): text commands to the server (`auth`, `pair`, `list`, `attach`,
-// `new`, `resize`, `detach`, agent actions, `time add SECS|none`), JSON text back (including
+// `new`, `resize`, `detach`, agent actions, `time add SECS|none`, `order KEY…`), JSON text back (including
 // `alert` when a Claude session needs you or is done), terminal output as binary frames,
 // keyboard input as binary frames.
 'use strict';
@@ -52,7 +52,10 @@ const state = {
   sent: null,          // last message sent from the peek sheet: { id, at, busy }
   seen: new Set(),     // results already looked at (no longer sorted first)
   until: null,         // when the Mac turns remote access off (Unix time), null: no limit
+  order: [],           // session keys as arranged on a device (kept by the Mac), empty: by status
+  reorder: false,      // the list is in reorder mode
 };
+let drag = null;       // reorder mode: { li, y0, clientY, frame } while a card is moved
 
 // ---------------------------------------------------------------------------------------------
 // Terminal
@@ -258,6 +261,7 @@ function onMessage(m) {
     case 'sessions':
       state.sessions = m.list || [];
       if ('until' in m) state.until = m.until;
+      if (Array.isArray(m.order)) state.order = m.order;
       renderTimer();
       bannerStillTrue();
       pruneMuted();
@@ -400,6 +404,7 @@ function sessionChanged() {
 }
 
 function show(view) {
+  if (view !== 'list' && state.reorder) setReorder(false);
   state.view = view;
   const inSession = view === 'session';
   const L = inSession ? sessionLayout() : { agent: false, split: false, termShown: false, agentShown: false };
@@ -504,8 +509,16 @@ function rank(s) {
   const rank = { needs: 0, error: 1, working: 3, idle: 5 }[c.state];
   return rank === undefined ? 6 : rank;
 }
+// Once arranged on a device: that order, Claude sessions still before terminals, and the sessions
+// arranged since after the others, by status.
 function sortedSessions() {
-  return [...state.sessions].sort((a, b) => rank(a) - rank(b) || (a.claude && b.claude ? a.claude.since - b.claude.since : 0) || a.id - b.id);
+  const byStatus = (a, b) => rank(a) - rank(b) || (a.claude && b.claude ? a.claude.since - b.claude.since : 0) || a.id - b.id;
+  if (!state.order.length) return [...state.sessions].sort(byStatus);
+  const pos = (s) => {
+    const i = state.order.indexOf(sessionKey(s.id, s.created));
+    return i < 0 ? state.order.length : i;
+  };
+  return [...state.sessions].sort((a, b) => (a.claude ? 0 : 1) - (b.claude ? 0 : 1) || pos(a) - pos(b) || byStatus(a, b));
 }
 
 function timeSpan(since, prefix) {
@@ -536,9 +549,13 @@ function project(s) {
 }
 
 function renderList() {
-  if (state.view !== 'list') return;
+  if (state.view !== 'list' || drag) return; // a card being moved: redone when it is dropped
   const ul = $('sessions');
   ul.textContent = '';
+  ul.classList.toggle('reorder', state.reorder);
+  $('summary').hidden = state.reorder;
+  $('arrange').hidden = !state.reorder;
+  $('arrange-auto').hidden = !state.order.length;
   const agents = state.sessions.filter((s) => s.claude);
   const count = (st) => agents.filter((s) => s.claude.state === st).length;
   const parts = [];
@@ -567,8 +584,10 @@ function renderList() {
       const mode = modeName(c);
       if (mode && mode !== 'manual mode') b.appendChild(el('div', 'a-meta', mode));
       // Needs you: the sheet answers fastest. Otherwise its conversation (long press: terminal).
-      b.addEventListener('click', () => (c.state === 'needs' ? openPeek(s.id) : openSession(s.id, 'agent')));
-      onLongPress(b, () => openSession(s.id, 'term'));
+      if (!state.reorder) {
+        b.addEventListener('click', () => (c.state === 'needs' ? openPeek(s.id) : openSession(s.id, 'agent')));
+        onLongPress(b, () => openSession(s.id, 'term'));
+      }
     } else {
       if (!terminalsHeader) {
         terminalsHeader = true;
@@ -588,11 +607,104 @@ function renderList() {
       const metaEl = el('div', 'meta', meta.join(' · ') + ' · ');
       metaEl.appendChild(timeSpan(s.created, 'started '));
       b.appendChild(metaEl);
-      b.addEventListener('click', () => openSession(s.id, 'term'));
+      if (!state.reorder) b.addEventListener('click', () => openSession(s.id, 'term'));
     }
     li.appendChild(b);
+    li.dataset.key = sessionKey(s.id, s.created);
+    li.dataset.group = c ? 'agent' : 'term';
+    if (state.reorder) {
+      b.tabIndex = -1;
+      li.appendChild(grip(li));
+    }
     ul.appendChild(li);
   }
+}
+
+// --- Reorder mode: a card follows its grip and passes the cards of its group (Claude sessions or
+// terminals); dropping it saves the whole list on the Mac, for every device.
+
+function grip(li) {
+  const g = el('span', 'grip');
+  g.setAttribute('aria-hidden', 'true');
+  g.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 8h14M5 12h14M5 16h14"/></svg>';
+  if (pointerEvents) {
+    g.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      g.setPointerCapture(e.pointerId);
+      dragStart(li, e.clientY);
+    });
+    const moved = (e) => { if (drag) drag.clientY = e.clientY; };
+    for (const [ev, fn] of [['pointermove', moved], ['pointerup', dragEnd], ['pointercancel', dragEnd]]) g.addEventListener(ev, fn);
+  } else {
+    // Not passive: preventDefault keeps the list from scrolling under the finger.
+    g.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      dragStart(li, e.touches[0].clientY);
+    }, { passive: false });
+    g.addEventListener('touchmove', (e) => {
+      e.preventDefault();
+      if (drag) drag.clientY = e.touches[0].clientY;
+    }, { passive: false });
+    for (const ev of ['touchend', 'touchcancel']) g.addEventListener(ev, dragEnd);
+  }
+  return g;
+}
+
+function dragStart(li, clientY) {
+  if (drag) return;
+  const view = $('view-list');
+  drag = { li, y0: clientY + view.scrollTop, clientY, frame: 0 };
+  li.classList.add('dragging');
+  drag.frame = requestAnimationFrame(dragFrame);
+}
+
+// Each frame: scroll when the finger rests near an edge, follow it, and swap with the neighbour
+// whose middle the card passed. The neighbour moves, never the card: moving the card out of the
+// page would end its touch (or pointer capture).
+function dragFrame() {
+  if (!drag) return;
+  const view = $('view-list');
+  const box = view.getBoundingClientRect();
+  const edge = 56;
+  if (drag.clientY < box.top + edge) view.scrollTop -= Math.ceil((box.top + edge - drag.clientY) / 6);
+  else if (drag.clientY > box.bottom - edge) view.scrollTop += Math.ceil((drag.clientY - box.bottom + edge) / 6);
+  const li = drag.li;
+  const ul = li.parentNode;
+  const same = (n) => n && n.dataset.group === li.dataset.group;
+  const mid = (n) => n.offsetTop + n.offsetHeight / 2;
+  const y = drag.clientY + view.scrollTop;
+  for (let i = 0; i < 50; i++) {
+    const top = li.offsetTop + y - drag.y0;
+    const prev = li.previousElementSibling, next = li.nextElementSibling;
+    const before = li.offsetTop;
+    if (same(prev) && top < mid(prev)) ul.insertBefore(prev, li.nextSibling);
+    else if (same(next) && top + li.offsetHeight > mid(next)) ul.insertBefore(next, li);
+    else break;
+    drag.y0 += li.offsetTop - before;
+  }
+  li.style.transform = `translateY(${y - drag.y0}px)`;
+  drag.frame = requestAnimationFrame(dragFrame);
+}
+
+function dragEnd() {
+  if (!drag) return;
+  cancelAnimationFrame(drag.frame);
+  drag.li.classList.remove('dragging');
+  drag.li.style.transform = '';
+  drag = null;
+  const keys = [...$('sessions').querySelectorAll('li[data-key]')].map((li) => li.dataset.key);
+  const shown = sortedSessions().map((s) => sessionKey(s.id, s.created));
+  if (keys.join(' ') !== shown.join(' ')) {
+    state.order = keys;
+    send(`order ${keys.join(' ')}`);
+  }
+  renderList();
+}
+
+function setReorder(on) {
+  if (drag) dragEnd();
+  state.reorder = on;
+  renderList();
 }
 
 function onLongPress(target, fn) {
@@ -1212,7 +1324,10 @@ function closeMenu() { $('menu').hidden = true; }
 function syncMenu() {
   const inSession = state.view === 'session';
   const s = inSession ? findSession(state.open) : null;
-  const shown = { main: !inSession, session: !!s, term: inSession && !$('view-term').hidden, claude: !!(s && s.claude), files: !!(s && rtApp && rtApp.files) };
+  const shown = {
+    main: !inSession, session: !!s, term: inSession && !$('view-term').hidden, claude: !!(s && s.claude), files: !!(s && rtApp && rtApp.files),
+    reorder: !inSession && state.sessions.length > 1 && !state.reorder,
+  };
   for (const el of $('menu').querySelectorAll('[data-in]')) el.hidden = !shown[el.dataset.in];
   if (!state.ready) $('menu-remote').hidden = true; // nothing to change while not connected
   if (s && s.claude) $('menu-notify').setAttribute('aria-checked', String(!isMuted(s)));
@@ -1232,6 +1347,17 @@ $('menu-kill').addEventListener('click', () => {
   const label = s.claude ? `claude · ${project(s)}` : s.running ? `${s.running} · ${s.cwd}` : s.cwd;
   if (!confirm(`End session #${s.id} (${label})? ${what}`)) return;
   send(`kill ${s.id} ${s.created}`);
+});
+$('menu-reorder').addEventListener('click', () => {
+  closeMenu();
+  setReorder(true);
+});
+$('arrange-done').addEventListener('click', () => setReorder(false));
+$('arrange-auto').addEventListener('click', () => {
+  state.order = [];
+  send('order');
+  renderList();
+  showToast('Sorted by status again: what needs you comes first.');
 });
 // The session's folder, in the iPhone app's own file browser (it asks the Mac with its token).
 $('menu-files').addEventListener('click', () => {

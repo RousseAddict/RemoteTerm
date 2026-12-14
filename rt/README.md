@@ -82,8 +82,8 @@ From then on, just open the address (bookmark it, or *Share > Add to Home Screen
 - **Compose** button (pencil): a normal text box (autocorrect, dictation, paste). **Send** types the text then
   Enter, which is the comfortable way to write prompts to Claude.
 - Swipe on the terminal to scroll back (in full-screen apps like vim, a swipe sends arrow keys).
-- `⋯` menu, depending on the screen: on the sessions list, the remote access time limit (+1 h, no limit) and
-  forget this device; with a terminal, the text size; in a Claude session, its notifications (on/off); in
+- `⋯` menu, depending on the screen: on the sessions list, the remote access time limit (+1 h, no limit),
+  **Reorder sessions** (below) and forget this device; with a terminal, the text size; in a Claude session, its notifications (on/off); in
   any session, **Files…** (iPhone app only, below) and **End this session…** (asks first; ends that session
   only, like `rt kill`).
 
@@ -137,6 +137,10 @@ Every Claude started afterwards inside an rt session reports what it's doing:
 - **Agents home**: Claude sessions sorted by attention (needs you → errors → new results → working → ready), each
   with its typed state (*permission*, *question*, *plan to approve*, *error*), one line saying exactly what it does
   or asks, and "quiet 2m" when a working Claude has printed nothing for a while. Plain terminals are listed after.
+- **Your own order**: `⋯` › **Reorder sessions**, then drag a card by its ≡ grip (Claude sessions and terminals
+  each stay in their group); **Done** to finish. The order is kept on the Mac, so every device shows it, and
+  it no longer moves with the states (the badge and the summary still say who needs you). Sessions started
+  later go after the arranged ones; **By status** in the same bar goes back to the order by attention.
 - **Tap an agent → peek sheet**, to act without opening its terminal: the full request (the exact command, the
   file and a mini diff, the question or the plan), Claude's own options as buttons (`1 · Yes`, `2 · Yes, and…`,
   `3 · No`, `Esc`), a reply box with quick replies (your own too: type, then ＋), **Stop** (Esc) and the
@@ -224,7 +228,8 @@ Every Claude started afterwards inside an rt session reports what it's doing:
 Everything lives in `~/.rt` (override with `RT_DIR`, which must stay short: Unix socket paths are limited to
 ~100 bytes): `bin/rt`, `enabled` (toggle), `daemon.sock` (private socket, `0600` in a `0700` folder),
 `daemon.lock`, `daemon.log`, and for remote access `remote.lock`, `remote.state`, `remote.log`,
-`remote.devices` (paired devices, `0600`), `remote.pair` (current code), `remote.until` (auto-off),
+`remote.devices` (paired devices, `0600`), `remote.pair` (current code), `remote.until` (auto-off), `remote.order`
+(the session order arranged on a device),
 `audit.log` (what devices did), `uploads/` (photos sent from a phone for Claude, `0600` files in a `0700`
 folder, deleted after 7 days).
 
@@ -248,12 +253,12 @@ Binary: ~1.4 MB (the web page and xterm.js are built in). `rt hook` takes a few 
   `ACORN=…/acorn/dist/acorn.js node web/safari12-check.mjs` (ES2019 syntax only, no newer APIs in the page's own
   code, no CSS Safari 12 drops). `web/compat.js` holds the polyfills; xterm.js is served from
   `web/vendor/safari12/` (`web/vendor/downlevel.sh`). Details: `docs/IOS-APP.md`.
-- `cargo test` runs 76 tests (≈40 s; sessions use `/bin/dash`, see below): 45 unit tests (SHA-1/base64 both ways/WebSocket framing, JSON, host names, pairing
+- `cargo test` runs 77 tests (≈40 s; sessions use `/bin/dash`, see below): 45 unit tests (SHA-1/base64 both ways/WebSocket framing, JSON, host names, pairing
   codes, QR, hook summaries, choice-menu detection, settings install/uninstall incl. the photo rule, the transcript reader on
   real recorded transcripts in `tests/fixtures/`, and the file browser's folder, paths and listings), 11 end-to-end tests of the local
   core (real PTYs, resize, idle/busy window close, snapshots, lagging client, `rt ls | head` ends quietly, Claude
   Code's session markers not inherited), 5 of the Claude support (hook
-  events → states, screen double-check, `rt hook` silent and harmless, `rt claude install/uninstall`), and 15 of
+  events → states, screen double-check, `rt hook` silent and harmless, `rt claude install/uninstall`), and 16 of
   remote access (on/off and port closed, the page and its headers, DNS rebinding refused, origin check, pairing
   incl. lockout, a phone-like client attaching, typing, resizing, background, `forget`, a session started from
   the phone, auto-off, changing the time limit from the phone and the Mac, Claude states pushed to the page,
@@ -261,7 +266,7 @@ Binary: ~1.4 MB (the web page and xterm.js are built in). `rt hook` takes a few 
   `/clear`, past conversations, load earlier, paths outside Claude's folder refused, the skills for the
   slash-command picker, photos: big ones from paired devices, private files, non-images refused, a week-old
   photo deleted, no big messages before pairing, the app's file browser: the shell's folder after `cd`, downloads whole,
-  nothing outside the folder).
+  nothing outside the folder, the session order shared by devices).
 - `RT_TRANSCRIPT=~/.claude/projects/<folder>/<id>.jsonl cargo test --release -- --ignored --nocapture real_transcript`
   reads a real transcript and prints how it went (speed, item kinds).
 - The tests run sessions with `/bin/dash`, not `/bin/sh` (bash 3.2 on macOS): bash crashed about once in 30 full

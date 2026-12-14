@@ -71,6 +71,10 @@ impl Paths {
     pub fn remote_until(&self) -> PathBuf {
         self.dir.join("remote.until")
     }
+    /// The session order arranged on a device (one `ID@CREATED` per line); none: by status.
+    pub fn remote_order(&self) -> PathBuf {
+        self.dir.join("remote.order")
+    }
     /// Photos sent from a phone for Claude to look at (deleted after 7 days).
     pub fn uploads(&self) -> PathBuf {
         self.dir.join("uploads")

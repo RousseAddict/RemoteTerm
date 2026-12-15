@@ -1,4 +1,4 @@
-# rt — local core (M1), Wi-Fi remote access (M2), Claude Code states (M3)
+# rt — reference
 
 A small background daemon owns your shell sessions. Terminal windows are just screens attached
 to it, so sessions survive closing a window, and a phone or a browser on the same Wi-Fi can attach
@@ -23,7 +23,7 @@ daemon, and new windows fall back to a plain shell (with a message) until it exi
 
 1. Terminal > Settings > Profiles > select **Basic** > ⚙︎ (bottom) > **Duplicate Profile**, name it **Basic (rt)**.
 2. In **Basic (rt)** > **Shell** tab:
-   - *Startup* > tick **Run command**: `/Users/<you>/.rt/bin/rt shell`, and **untick "Run inside shell"**.
+   - *Startup* > tick **Run command**: `/Users/<you>/.rt/bin/rt shell` (`rt enable` prints the exact path), and **untick "Run inside shell"**.
    - *Ask before closing* > "Only if there are processes other than the login shell and:" > add **`rt`**
      (rt keeps busy sessions alive when a window closes, so nothing is lost).
 3. Open a window with Shell > New Window > **Basic (rt)**. It should look exactly like a normal window.
@@ -102,7 +102,7 @@ pairs with a one-time code (5 wrong codes cancel it) and then holds a random 256
 accepts its own host names (`*.local`, IP, `localhost`) and its own origin, so other websites and DNS-rebinding
 tricks can't reach it. The server is a separate process (`rt remote serve`): the session daemon never touches
 the network. While remote access is on, the Mac doesn't idle-sleep (`caffeinate -i`; closing the lid still
-sleeps it). Encryption and access from anywhere come in M4.
+sleeps it). There is no encryption and no access from outside your network.
 
 **iPhone app** (also for an iPhone 5s on iOS 12): `ios/` wraps this page in a small native app (no browser
 bars, keyboard-aware layout, QR pairing from its own camera, native dialogs, notifications for a while after
@@ -118,7 +118,7 @@ the Mac changes. Each download is logged in `audit.log`. The app asks the Mac di
 (`GET /files/ID@CREATED/PATH`, `GET /file/…`): sessions of a daemon started before this version only know Claude's
 folder or the starting one, until the daemon restarts.
 
-## Claude Code: see and answer from the phone (M3)
+## Claude Code: see and answer from the phone
 
 ```sh
 rt claude install      # once: adds rt's hook to ~/.claude/settings.json (your original kept as settings.json.rt-backup)
@@ -187,7 +187,7 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   open. The iPhone app also notifies while it is in the background, as long as Claude works in a session you
   didn't mute and iOS lets it run (about 3 minutes on iOS 12, 30 s on newer iOS): it asks the Mac itself
   (`GET /alerts/N` with its device token), and goes to sleep after 10 s when nothing is working. Real
-  lock-screen push needs APNs or HTTPS (M4/M6).
+  lock-screen push would need APNs.
 - The hook (`rt hook`) prints nothing and always succeeds quickly; outside rt sessions or when rt isn't running
   it does nothing, so Claude behaves exactly as before. It sends rt a summary (tool + file/command, prompt and
   reply snippets) and, **only while Claude waits for you**, the full pending request (the command, or the edit's

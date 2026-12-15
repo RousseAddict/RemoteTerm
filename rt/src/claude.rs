@@ -1,4 +1,4 @@
-//! Claude Code support (M3).
+//! Claude Code support.
 //!
 //! - `rt hook`: Claude Code's hooks run it for each event. Inside an rt session it reports what
 //!   Claude is doing to the daemon (summarised: which tool, on what; never file contents or tool

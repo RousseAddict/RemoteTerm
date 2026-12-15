@@ -2,11 +2,12 @@
 name = "rt"
 version = "0.1.0"
 edition = "2024"
-description = "remote-term: thin terminal session daemon (local core, M1)"
+description = "Terminal sessions that outlive their window, reachable from a phone, with Claude Code states"
+license = "MIT"
 publish = false
 
 [dependencies]
-# Both reviewed for M0 (build scripts, suspicious APIs, RustSec advisories) on 2026-12-05.
+# Both reviewed (build scripts, suspicious APIs, RustSec advisories) on 2026-12-05.
 libc = "0.2.191"
 vt100 = "0.18.1"
 # QR code for pairing a phone (Nayuki, no deps, forbids unsafe; reviewed 2026-12-05)

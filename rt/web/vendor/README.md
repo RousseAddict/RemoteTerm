@@ -26,7 +26,7 @@ code. See `docs/IOS-APP.md` §3.
 | `safari12/xterm.js` | `xterm.js`, esbuild 0.25.12 | `6b9021e16eced19d…` |
 | `safari12/addon-fit.js` | `addon-fit.js`, esbuild 0.25.12 | `75e9d8ddfc922028…` |
 
-esbuild was not downloaded: the darwin-x64 0.25.12 binary already installed on this Mac was checked
+esbuild was not downloaded: a darwin-x64 0.25.12 binary already on the machine was checked
 byte-identical to the registry tarball (binary sha256 `bd09e65a6a1a903c…`, tarball sha512 matching the
 registry's integrity) on 2026-12-06. Re-run `ESBUILD=… ./downlevel.sh` after updating xterm.js, then
 `node ../safari12-check.mjs` (see its header).

@@ -1,15 +1,15 @@
-//! Remote access (M2): a small HTTP/WebSocket server so a phone or a browser on the same Wi-Fi
+//! Remote access: a small HTTP/WebSocket server so a phone or a browser on the same Wi-Fi
 //! can attach to rt sessions.
 //!
 //! - It is its own process (`rt remote serve`) and runs only while remote access is on. The
 //!   session daemon never touches the network; `rt remote off` stops this process, which closes
 //!   the port and disconnects every device. Sessions keep running.
 //! - Only this Mac and peers on the local network (the subnet of an `en*` interface: Wi-Fi or
-//!   Ethernet) are served. VPN/ZeroTier interfaces are not (that comes with HTTPS in M4).
+//!   Ethernet) are served. VPN interfaces are not (that would need HTTPS).
 //! - A device pairs once with a one-time code (QR code or typed), then authenticates with a
 //!   random token kept in the page's storage. Host and Origin are checked on every request, so
 //!   other websites and DNS-rebinding tricks can't reach it.
-//! - Plain HTTP: traffic is not encrypted on the Wi-Fi. Home network only (docs/PLAN.md §6).
+//! - Plain HTTP: traffic is not encrypted on the Wi-Fi. Home network only.
 //! - While on, it keeps the Mac from idle-sleeping (`caffeinate -i`, ends with the server).
 //! - Optional auto-off time (`--for 2h`) in `remote.until`: the server exits when it's reached.
 //!   It can be changed while on, from the Mac (`rt remote on --for/--no-limit`) or from a paired

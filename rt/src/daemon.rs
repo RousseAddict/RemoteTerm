@@ -31,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The screen model keeps no scrollback: snapshots only need the visible screen, and the local
 /// terminal keeps its own native scrollback. (vt100 cells are 32 bytes each, so 2000 lines of
-/// history at 160 columns would cost ~10 MB per session.) Phone history (M2) will use a compact
+/// history at 160 columns would cost ~10 MB per session.) Phone history would use a compact
 /// plain-text ring buffer instead.
 const SCROLLBACK_LINES: usize = 0;
 /// Max queued output chunks per client before it is considered lagging and resynced by snapshot.
@@ -63,7 +63,7 @@ struct Session {
     inner: Mutex<Inner>,
     /// Unix time in milliseconds of the session's last output (a quiet "working" Claude may be stuck).
     last_output: AtomicU64,
-    /// What Claude Code is doing in this session, from its hooks (M3). None = no Claude here.
+    /// What Claude Code is doing in this session, from its hooks. None = no Claude here.
     /// Lock order: `claude` before `inner`, never the reverse.
     claude: Mutex<Option<Claude>>,
 }

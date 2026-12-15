@@ -1,8 +1,8 @@
 #!/bin/bash
-# build.sh — Build + IPA pipeline for the rt iOS app (RemoteTerm), iPhone 5s / iOS 12.
+# build.sh — Build + IPA pipeline for the rt iOS app (RemoteTerm), iOS 12.2 and later.
 #
-# Same pipeline as a sibling app's build.sh (sync to build-mac, xcodebuild unsigned, ad-hoc
-# codesign, zip Payload), plus two checks of our own:
+# xcodebuild unsigned, ad-hoc codesign, zip Payload; on this Mac or on another Mac over
+# ssh (BUILD_HOST), plus two checks:
 #   - before building: the page the app shows (rt/web, served by the Mac) must still
 #     parse and run on iOS 12's WebKit (rt/web/safari12-check.mjs). The app is only
 #     a window onto that page: if the page breaks on iOS 12, the app is a blank screen.
@@ -10,23 +10,26 @@
 #     Objective-C, so nothing gets embedded: the IPA stays around 100 KB).
 #
 # Default target: iOS 12.2 minimum, arm64 only (iOS 11 dropped 32-bit, so every
-# iOS 12 device is arm64). 12.2 rather than 12.0 to match a sibling app and the Swift ABI
-# floor, should Swift ever come in; the 5s runs 12.5.7, so it costs nothing.
+# iOS 12 device is arm64). 12.2 rather than 12.0 is the Swift ABI floor, should
+# Swift ever come in; it costs nothing on an iPhone 5s (iOS 12.5).
 #
-# This repo is the source of truth; build-mac is only a build slave, re-synced on every
-# run. Never edit on build-mac.
+# Needs Xcode 13 (the last one that targets iOS 12 with arm64 only). Building on
+# another Mac: set BUILD_HOST=user@host; this repo stays the source of truth and the
+# build Mac's copy is re-synced on every run. Never edit there.
 #
-# Credentials are never stored here. BUILD_PASS (and ACORN, the path to an acorn
-# 8.x dist/acorn.js for the page check) come from the environment or from
-# ios/.env.local (gitignored, chmod 600, sourced automatically).
+# Settings come from the environment or from ios/.env.local (gitignored, chmod 600,
+# sourced automatically): BUILD_HOST, BUILD_PASS (ssh password, only if the build
+# Mac doesn't take your ssh key), ACORN (path to an acorn 8.x dist/acorn.js for the
+# page check).
 #
 # Usage:
-#   ./build.sh                                  # check page, sync + build on build-mac
+#   ./build.sh                                  # check page, build (on BUILD_HOST if set)
 #   CONFIGURATION=Release ./build.sh            # release build
-#   SYNC=0 ./build.sh                           # build what is already on build-mac
+#   SYNC=0 ./build.sh                           # build what is already on BUILD_HOST
 #   PAGE_CHECK=0 ./build.sh                     # skip the iOS 12 page check
-#   SDK=iphonesimulator ARCHS=x86_64 ./build.sh # simulator build (build-mac is Intel)
-#   BUILD_HOST= ./build.sh                      # build on this machine (needs Xcode)
+#   SDK=iphonesimulator ARCHS=x86_64 ./build.sh # simulator build (Intel build Mac)
+#   BUILD_HOST= ./build.sh                      # build on this machine, even if
+#                                               # .env.local names a build Mac
 
 set -e
 
@@ -45,33 +48,34 @@ if [ "$SDK" = iphonesimulator ]; then          # never where the phone's IPA goe
 else
   OUTPUT_IPA="${OUTPUT_IPA:-$HOME/Desktop/$PROJECT_NAME.ipa}"
 fi
-SYNC="${SYNC:-1}"                          # 0 = skip the rsync, build build-mac's copy as-is
+SYNC="${SYNC:-1}"                          # 0 = skip the rsync, build BUILD_HOST's copy as-is
 PAGE_CHECK="${PAGE_CHECK:-1}"              # 0 = skip the iOS 12 check of rt/web
 HERE="$(cd "$(dirname "$0")" && pwd)"
 LOCAL_PROJECT_DIR="${LOCAL_PROJECT_DIR:-$HERE/$PROJECT_NAME}"
 
-# BUILD_HOST uses ${VAR-default}, not ${VAR:-default}: setting it to the empty
-# string is meaningful (= build on this machine, no ssh), unlike leaving it unset.
-BUILD_HOST="${BUILD_HOST-builder@192.168.1.101}"   # IP — build-mac.local mDNS hangs
-SSH_OPTS="-o IdentitiesOnly=yes -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o ConnectTimeout=10"
-
+# BUILD_HOST set in the environment, even to the empty string (= build on this
+# machine), wins over ios/.env.local.
+[ "${BUILD_HOST+set}" = set ] && HOST_FROM_ENV="$BUILD_HOST"
 ENV_LOCAL="$HERE/.env.local"
 # shellcheck source=/dev/null
 [ -f "$ENV_LOCAL" ] && . "$ENV_LOCAL"
+[ -n "${HOST_FROM_ENV+set}" ] && BUILD_HOST="$HOST_FROM_ENV"
+BUILD_HOST="${BUILD_HOST:-}"
 
-if [ -n "$BUILD_HOST" ] && [ -z "${BUILD_PASS:-}" ]; then
-  echo "ERROR: BUILD_PASS is not set." >&2
-  echo "       Either:  echo 'BUILD_PASS=…' >> $ENV_LOCAL" >&2
-  echo "       or:      BUILD_PASS=… ./build.sh" >&2
-  echo "       or build locally with:  BUILD_HOST= ./build.sh" >&2
-  exit 1
+SSH_OPTS="-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10"
+if [ -n "$BUILD_HOST" ] && [ -n "${BUILD_PASS:-}" ]; then
+  # Password login through sshpass, which reads SSHPASS from the environment. Using
+  # -p instead would put the password in the process arguments, where any local
+  # process can read it via ps. The env-var name must be ATTACHED (-eSSHPASS): with
+  # a space, sshpass 1.10 swallows the following argument ("ssh").
+  export SSHPASS="$BUILD_PASS"
+  SSH="sshpass -eSSHPASS ssh"
+  SCP="sshpass -eSSHPASS scp"
+  SSH_OPTS="$SSH_OPTS -o IdentitiesOnly=yes -o PubkeyAuthentication=no"
+else
+  SSH="ssh"
+  SCP="scp"
 fi
-
-# sshpass reads SSHPASS from the environment. Using -p instead would put the
-# password in the process arguments, where any local process can read it via ps.
-# The env-var name must be ATTACHED (-eSSHPASS): with a space, sshpass 1.10
-# swallows the following argument — "ssh" — and looks for a $ssh variable.
-export SSHPASS="${BUILD_PASS:-}"
 
 # ── Page check (local) ───────────────────────────────────────────────────────
 if [ "$PAGE_CHECK" = 1 ]; then
@@ -180,20 +184,20 @@ BASE_PATH="${REMOTE_BASE:-\$HOME/Documents/$PROJECT_NAME}"
 if [ -n "$BUILD_HOST" ]; then
   echo "==> [min iOS $DEPLOYMENT_TARGET / $ARCHS] Building $PROJECT_NAME on $BUILD_HOST..."
 
-  # Push the local sources up. No --delete: build-mac's copy is a mirror, but a stray
-  # file there is harmless (the pbxproj decides what compiles).
+  # Push the local sources up. No --delete: the build Mac's copy is a mirror, but a
+  # stray file there is harmless (the pbxproj decides what compiles).
   if [ "$SYNC" = 1 ] && [ -d "$LOCAL_PROJECT_DIR" ]; then
     echo "[0/5] Syncing sources -> $BUILD_HOST..."
-    sshpass -eSSHPASS ssh $SSH_OPTS "$BUILD_HOST" "mkdir -p \"$BASE_PATH/$PROJECT_NAME\""
+    $SSH $SSH_OPTS "$BUILD_HOST" "mkdir -p \"$BASE_PATH/$PROJECT_NAME\""
     rsync -az --exclude 'DerivedData' --exclude 'build' \
                --exclude '.DS_Store' --exclude 'xcuserdata' \
-      -e "sshpass -eSSHPASS ssh $SSH_OPTS" \
+      -e "$SSH $SSH_OPTS" \
       "$LOCAL_PROJECT_DIR/" "$BUILD_HOST:$BASE_PATH/$PROJECT_NAME/"
   fi
 
-  emit_build_script | sshpass -eSSHPASS ssh $SSH_OPTS "$BUILD_HOST" bash
+  emit_build_script | $SSH $SSH_OPTS "$BUILD_HOST" bash
   echo "==> Copying IPA to $OUTPUT_IPA..."
-  sshpass -eSSHPASS scp $SSH_OPTS \
+  $SCP $SSH_OPTS \
     "$BUILD_HOST:$BASE_PATH/build/$PROJECT_NAME.ipa" "$OUTPUT_IPA"
 else
   echo "==> [min iOS $DEPLOYMENT_TARGET / $ARCHS] Building $PROJECT_NAME locally..."

@@ -1,21 +1,19 @@
-# iOS app for the iPhone 5s (iOS 12): reference
+# iOS app (iOS 12.2 and later): reference
 
 `ios/` is a native wrapper around the rt page, built to run well on an iPhone 5s (A7, 1 GB RAM,
-4" 320×568 screen, iOS 12.5.7) and on every later iPhone. Same pipeline as a sibling app: hand-written
-Xcode project, built on build-mac by `ios/build.sh`, ad-hoc signed, sideloaded. This file is the "why";
-the app's sources carry no comments (a sibling app's rule), except `LEGACY(ios12)` markers.
+4" 320×568 screen, iOS 12.5) and on every later iPhone: a hand-written Xcode project, built by
+`ios/build.sh`, ad-hoc signed, sideloaded. This file is the "why"; the app's sources carry no
+comments, except `LEGACY(ios12)` markers.
 
-Status 2026-12-06: built and verified on build-mac (Xcode 13.2.1, SDK 15.2) and in the iOS 15.2
-simulator on an iPhone SE (1st gen) profile, i.e. the 5s screen. 2026-12-07: in use on the 5s
-(iOS 12.5.8); added notifications while in the background and the QR scan on the page's pairing
-screen (§4).
+Built with Xcode 13.2.1 (SDK 15.2), checked in the iOS 15.2 simulator on an iPhone SE (1st gen)
+profile (the 5s screen), and used daily on an iPhone 5s (iOS 12.5.8).
 
 ## 1. What it is, and why a wrapper
 
 The app is one `WKWebView` showing the page the Mac already serves (`rt remote on`), plus what a
 browser tab can't do well on a 4" screen. The page stays the single client: no protocol, terminal
 emulator or Claude logic is duplicated in the app, so every page feature reaches the app for free.
-(The plan's M6 native app with SwiftTerm/APNs is still possible later; SwiftTerm needs iOS 13.)
+(A fully native client with SwiftTerm and APNs remains possible; SwiftTerm needs iOS 13.)
 
 What the app adds over Safari / a home-screen web app:
 
@@ -32,8 +30,8 @@ What the app adds over Safari / a home-screen web app:
 
 ## 2. Lightweight: Objective-C, not Swift
 
-Measured on a sibling app: Xcode 13.2.1 embeds 20 Swift runtime dylibs even at a 12.2 floor (66 MB
-IPA). Objective-C embeds nothing. Result, Release build:
+Measured on a small Swift app: Xcode 13.2.1 embeds 20 Swift runtime dylibs even at a 12.2 floor
+(a 66 MB IPA). Objective-C embeds nothing. Result, Release build:
 
 | | |
 |---|---|
@@ -53,7 +51,7 @@ iOS 12.2+ runs Safari 12.1's WebKit. As served before, the page was a **blank sc
    so nothing runs. Fixed by `rt/web/vendor/downlevel.sh`: esbuild `--target=safari12` lowers the
    syntax of the vendored 6.0.0 (+ fit addon) into `vendor/safari12/`, which the server now serves to
    everyone. Same code, +1.6 % size (128 KB gzip vs 120). The originals stay next to it for review.
-   esbuild was not downloaded: the 0.25.12 binary already installed in another project was checked
+   esbuild was not downloaded: a 0.25.12 binary already on the machine was checked
    byte-identical to the registry tarball (sha256 `bd09e65a…`) before use.
 2. **Runtime APIs** xterm.js and the page call that Safari 12.1 lacks: `rt/web/compat.js`, loaded
    first, feature-detected (no-op on modern browsers): `Element.replaceChildren` (xterm's DOM
@@ -77,8 +75,8 @@ iOS 12.2+ runs Safari 12.1's WebKit. As served before, the page was a **blank sc
    SyntaxError at script start ("Can't create duplicate variable that shadows a global property")
    and the whole of app.js never runs: the only visible symptom is a later script failing with
    `Can't find variable: $`. Modern browsers moved these to a prototype object, so nothing else
-   catches it. Renamed `term` → `terminal`, `direct` → `directInput`, `toast` → `showToast`
-   (2026-12-07); the check now refuses a top-level name equal to an id or name in index.html.
+   catches it. Renamed `term` → `terminal`, `direct` → `directInput`, `toast` → `showToast`;
+   the check now refuses a top-level name equal to an id or name in index.html.
 
 **Guard:** `rt/web/safari12-check.mjs` parses every served script as ES2019 (what Safari 12.1
 parses; it also rejects regex lookbehind), refuses top-level names equal to element ids, flags newer
@@ -101,7 +99,7 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
   port 7681 is added when missing, and only the origin is saved (`server` in user defaults). The
   pairing code is used once and never stored; the page keeps its token in localStorage (persistent
   `WKWebsiteDataStore.defaultDataStore`).
-- **The Mac's other addresses** (2026-12-08, for the VPN): a `.local` name only resolves on the
+- **The Mac's other addresses** (for a VPN): a `.local` name only resolves on the
   home network, not through a VPN. After each authentication the page passes on the Mac's
   addresses from the server's `ready` message (`addrs`: its Bonjour name and each Wi-Fi/Ethernet
   IPv4, as `host:port`). The app keeps those that are `.local` names or private IPv4s (10/8,
@@ -112,15 +110,16 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
   - **The token travels with it**: localStorage belongs to one origin, so the app keeps a copy of
     the device token (`token` in user defaults, the same protection as the page's own storage). A
     document-start script writes it into the page's storage under the Mac's other origins when it
-    is missing there. Over the VPN the page at `192.168.1.30:7681` is already paired.
+    is missing there. Over a VPN the page at the Mac's IP (e.g. `192.168.1.20:7681`) is then
+    already paired.
   - **Changing Mac** (a connect or QR to an address that isn't one of this Mac's) forgets the
     alternates, `working` and the token. An explicit connect tries that address only.
   - **WebKit gotcha**: the token script changes with the token and the addresses, so the user
     scripts are rebuilt (`removeAllUserScripts`, then new `WKUserScript`s from their source
     text). Re-adding the *same* `WKUserScript` objects after `removeAllUserScripts` leaves them
     inert: no `rtApp`, no bridge, not a single page message.
-  - **Checked in the simulator** (build-mac, 2026-12-08): pair through `my-mac.local:PORT`, then
-    launch with `-server http://192.168.1.99:PORT/ -working "" -alternates '("http://<Mac IP>:PORT/")'`
+  - **Checked in the simulator**: pair through `my-mac.local:PORT`, then launch with
+    `-server http://192.168.1.99:PORT/ -working "" -alternates '("http://<Mac IP>:PORT/")'`
     (launch arguments override user defaults). The unreachable address fails after 6 s, the IP
     loads, and the page there is authenticated with the handed-over token (no new pairing in
     `remote.log`).
@@ -169,8 +168,8 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
   poll stops and delivered notifications are cleared: the page shows the state. Permission is
   asked right after the first authentication. Why not APNs: real push (phone locked for long,
   app closed, away from home) needs an App ID with push, an APNs key on the Mac and a test that
-  push works for an AppSync-installed app; set aside on 2026-12-07 in favour of this.
-- **Files** (2026-12-10, `FilesViewController.m`): the page's `⋯` › **Files…** (shown only when
+  push works for an AppSync-installed app; set aside in favour of this.
+- **Files** (`FilesViewController.m`): the page's `⋯` › **Files…** (shown only when
   `rtApp.files`) sends `files`; the app opens its own browser, full screen, and asks the Mac itself
   with the device token, on the origin the page is loaded from: `GET /files/ID@CREATED/PATH` (JSON
   `{path, total, entries: [{name, dir, size, mtime}]}`) and `GET /file/ID@CREATED/PATH` (the bytes).
@@ -183,7 +182,7 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
   iOS doesn't know, like `.rs` or `.toml`), else QuickLook if it can, else the share sheet. Swipe left: share sheet directly. Leaving a folder cancels its download;
   Done deletes `tmp/rt-files`. Why native: WKWebView can't download on iOS 12 (WKDownload is iOS
   14.5), and a file opened in the page's own web view would replace the page. Checked in the
-  simulator (build-mac, 2026-12-10) with a scratch copy of the app that tapped by itself: listing,
+  simulator with a scratch copy of the app that tapped by itself: listing,
   sorting, hidden files, the text viewer, QuickLook on a PNG, the share sheet.
 - **Menu**: a three-finger long press: Reload, Scan a pairing QR code, Change Mac.
 - **Entitlements** (`RemoteTerm.entitlements`, device builds only): `application-identifier` and
@@ -199,20 +198,30 @@ ACORN=/path/to/acorn/dist/acorn.js node rt/web/safari12-check.mjs
 
 ## 5. Build
 
+Needs Xcode 13 (the last one that builds an arm64-only app for iOS 12), on this Mac or on another
+Mac reachable over ssh.
+
 ```sh
 cd ios
-./build.sh                                   # page check, sync + Debug build on build-mac -> ~/Desktop/RemoteTerm.ipa
+./build.sh                                   # page check + Debug build -> ~/Desktop/RemoteTerm.ipa
 CONFIGURATION=Release ./build.sh             # what goes on the phone
-SDK=iphonesimulator ARCHS=x86_64 ./build.sh  # simulator build (build-mac is Intel) -> ~/Desktop/RemoteTerm-simulator.ipa
+SDK=iphonesimulator ARCHS=x86_64 ./build.sh  # simulator build (Intel Mac) -> ~/Desktop/RemoteTerm-simulator.ipa
 ```
 
-`ios/.env.local` (gitignored, 0600): `BUILD_PASS=…` (build-mac's password, as in a sibling app) and
-`ACORN=…`. build-mac is only a build slave (`~/Documents/RemoteTerm`), re-synced on every run.
+Settings, in the environment or in `ios/.env.local` (gitignored, keep it `chmod 600`):
 
-## 6. Install on the 5s
+| Variable | |
+|---|---|
+| `ACORN` | Path to an acorn 8.x `dist/acorn.js`, for the iOS 12 page check (or `PAGE_CHECK=0`) |
+| `BUILD_HOST` | `user@host` of a Mac with Xcode 13: the sources are rsynced to `~/Documents/RemoteTerm` there, built, and the IPA copied back. Empty: build on this Mac |
+| `BUILD_PASS` | That Mac's ssh password, only if it doesn't take your ssh key (needs `sshpass`) |
 
-The IPA is ad-hoc signed, like a sibling app's: the jailbroken 5s needs AppSync Unified. Then either
-Filza (open the IPA) or over USB: `ideviceinstaller -i ~/Desktop/RemoteTerm.ipa`.
+## 6. Install
+
+The IPA is ad-hoc signed, so it installs as is only on a jailbroken device with AppSync Unified:
+open it in Filza, or over USB with `ideviceinstaller -i ~/Desktop/RemoteTerm.ipa`. On a stock
+device, open `ios/RemoteTerm/RemoteTerm.xcodeproj` in Xcode instead, set your own team and a bundle
+identifier of yours under *Signing & Capabilities*, and run it on the phone.
 
 **The Mac must serve the new page first**: the app shows whatever page the Mac serves. After
 `cargo build --release` in `rt/`: `rt install`, then `rt remote off && rt remote on`. An older
@@ -223,12 +232,12 @@ server still serves the ES2021 xterm.js, and the app shows the red "page failed 
 `grep -rn "LEGACY(ios12)" ios rt/web rt/src` is the whole surface: pre-UIScene app delegate,
 `UIActivityIndicatorViewStyleWhite`, the keyboard-driven frame shrink (the page can follow
 `visualViewport` from iOS 13), `compat.js`, the pointer-event fallback, the EXIF turn, and the
-Safari 12 xterm build. Once the 5s is retired: delete those and serve `vendor/xterm.js` again.
+Safari 12 xterm build. Once iOS 12 support is dropped: delete those and serve `vendor/xterm.js` again.
 
 Not legacy, keep: Objective-C (no runtime to embed on any Xcode), the native dialogs, the
 web-process reload, the accessory bar removal, the error screen, QR pairing, background alerts.
 
-## 8. Performance (audit 2026-12-07)
+## 8. Performance
 
 Measured in Chromium with the CPU slowed 4× (roughly an A7) at 320×568, on real Claude transcripts;
 orders of magnitude, not 5s numbers.
@@ -258,17 +267,17 @@ Verified:
   `replaceChildren`, `WeakRef`, `visualViewport`, `allSettled`, `matchAll`): polyfills used,
   pairing, terminal rendering, typing, key bar by touch with the focus kept, no errors. Same flow
   with the modern APIs. Flex-gap rules and the EXIF parser checked separately.
-- `cargo test`: 61 tests pass; the server test now checks that `/xterm.js` is the Safari 12 build.
-- 2026-12-07, notifications and menus: alert rules unit-tested (first list, done threshold, Mac
+- `cargo test`: the server test checks that `/xterm.js` is the Safari 12 build.
+- Notifications and menus: alert rules unit-tested (first list, done threshold, Mac
   presence, reused session numbers) and end to end (WebSocket `alert` + `GET /alerts/N` long poll,
-  401 without a paired token); 67 tests. Page at 320×568 without the iOS 12-missing APIs: scan
+  401 without a paired token). Page at 320×568 without the iOS 12-missing APIs: scan
   button in the app's pairing screen, `⋯` menu per screen, banner from a server alert, muted session
   stays silent, `rtOpen`. Simulator (iOS 15.2): the permission prompt right after pairing; in the
   background the app received the alert 4 s after the hook and the background task ended cleanly
   at expiry; the page resumed on return. Not seen yet: a notification actually displayed (the
   simulator prompt was not answered) and the 3-minute window on iOS 12.
 
-Not testable without the 5s (no iOS 12 simulator runtime on build-mac; the 5s was not connected):
+Only a real iOS 12 device shows (Xcode 13 has no iOS 12 simulator runtime):
 real Safari 12.1 parsing/rendering, keyboard show/hide and the frame shrink, accessory bar removal,
 `focus()` from a touchend raising the keyboard, QR scanning, EXIF on a real camera photo, DOM
 renderer speed on the A7, the page's `visibilitychange` when the app goes to the background.

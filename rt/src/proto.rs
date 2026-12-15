@@ -143,7 +143,7 @@ impl<'a> Dec<'a> {
 pub enum ClientKind {
     /// A terminal window on this Mac. Closing it may end an idle session (native behaviour).
     Local = 0,
-    /// Phone / browser (M2+). Never ends a session by disconnecting.
+    /// Phone / browser. Never ends a session by disconnecting.
     Remote = 1,
 }
 

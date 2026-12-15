@@ -12,3 +12,6 @@ ios/.env.local
 DerivedData/
 xcuserdata/
 *.ipa
+
+# Personal notes kept out of the repository (plans, research, spikes)
+private/

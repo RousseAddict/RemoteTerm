@@ -1,4 +1,4 @@
-//! M0 check 0.3: PTY + vt100 on macOS 11.
+//! Early check: PTY + vt100 on macOS 11.
 //! Spawns a shell on a fresh PTY, mirrors its output into a vt100 screen model,
 //! and checks the macOS-specific bits we rely on (controlling tty, tcgetpgrp on the master,
 //! proc_name, resize via TIOCSWINSZ, alternate screen tracking, snapshot generation).

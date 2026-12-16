@@ -239,6 +239,18 @@ pre.diff .more { color: var(--muted); display: block; }
 .answers button.yes { background: var(--ok); border-color: var(--ok); color: #04210c; font-weight: 600; }
 .answers button.esc { flex: 0 0 auto; }
 .answers button.armed { background: var(--bad); border-color: var(--bad); color: #fff; }
+/* A question's options: a tap picks one (ticks, for a multi-select question), Send answers */
+.answers button.choice { flex: 1 1 100%; display: flex; align-items: flex-start; white-space: normal; }
+.answers button.choice .mark { flex: none; width: 18px; height: 18px; margin: 1px 10px 0 0; border: 2px solid var(--muted); border-radius: 50%; color: #fff; font: 700 13px/14px -apple-system, system-ui, sans-serif; text-align: center; }
+.answers button.choice.box .mark { border-radius: 4px; }
+.answers button.choice .txt { display: flex; flex-direction: column; min-width: 0; }
+.answers button.choice .desc { margin-top: 2px; font-size: 13px; color: var(--muted); }
+.answers button.choice.on { border-color: var(--accent); background: #16243d; }
+.answers button.choice.on .mark { border-color: var(--accent); background: var(--accent); box-shadow: inset 0 0 0 3px #16243d; }
+.answers button.choice.box.on .mark { box-shadow: none; }
+.answers button.choice.box.on .mark::after { content: '✓'; }
+.answers button.send { text-align: center; }
+.answers button.send:disabled { opacity: 0.45; }
 #peek-compose { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 10px; }
 #peek-quick { display: flex; gap: 6px; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; padding-bottom: 6px; }
 #peek-quick::-webkit-scrollbar { display: none; }

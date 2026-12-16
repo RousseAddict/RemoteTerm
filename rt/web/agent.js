@@ -332,7 +332,7 @@ function renderAgentLive() {
       renderRequest(body, s);
       card.appendChild(body);
       const menu = el('div', 'answers');
-      if (!renderMenu(menu, s)) card.appendChild(el('p', 'muted', 'Answer in the Terminal tab (no choices read from the screen).'));
+      if (!renderMenu(menu, s, $('agent-text'))) card.appendChild(el('p', 'muted', 'Answer in the Terminal tab (no choices read from the screen).'));
       card.appendChild(menu);
       live.appendChild(card);
     } else if (c.state === 'error') {
@@ -738,16 +738,20 @@ let sendGraceUntil = 0;
 const SEND_GRACE = 2000;
 function syncSendButton() {
   const empty = !$('agent-text').value.trim();
-  const stop = claudeBusy && empty && Date.now() >= sendGraceUntil;
+  const box = $('agent-live').querySelector('.answers');
+  const picked = !!(box && box.picked && box.picked());
+  const stop = claudeBusy && empty && !picked && Date.now() >= sendGraceUntil;
   const b = $('agent-send');
   b.classList.toggle('stop', stop);
   b.classList.toggle('primary', !stop);
-  b.classList.toggle('empty', empty && !stop); // a dim arrow: nothing to send yet
+  b.classList.toggle('empty', empty && !stop && !picked); // a dim arrow: nothing to send yet
   b.setAttribute('aria-label', stop ? 'Stop Claude (Esc)' : 'Send');
 }
 
 function agentSend() {
   const t = $('agent-text');
+  const box = $('agent-live').querySelector('.answers');
+  if (box && box.submit && box.submit(true)) return; // a question is open: this answers it
   if (!t.value.trim()) return;
   sayTo(state.open, t.value);
   sendGraceUntil = Date.now() + SEND_GRACE;

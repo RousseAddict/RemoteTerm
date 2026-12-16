@@ -178,6 +178,11 @@ Every Claude started afterwards inside an rt session reports what it's doing:
 - Answers are guarded: the server reads Claude's menu from the screen and types your choice only if that same
   menu is still showing (a late tap never answers a newer question). Commands that delete or overwrite (`rm -rf`,
   force-push, `curl | sh`…) need a second tap.
+- A question (AskUserQuestion) shows its options with their descriptions: a tap picks one (or ticks several, for
+  a multi-select question), **Send** answers, in the card or the reply box's send button. Words typed in the reply
+  box answer as *My own answer* (Claude's "Type something"). For a multi-select question the server ticks and
+  unticks to match, writes your words, then moves Claude's cursor to **Submit** and presses Enter. Several
+  questions come one after the other, then Claude's review (*Submit answers* / *Cancel*) with what you picked.
 - Alerts skip the agent you're looking at, and stay quiet while you're typing on the Mac (last minute). "Done"
   only pings for turns longer than 30 s. The Mac decides (`src/alerts.rs`), the same way for every device.
   **Notifications** in a session's `⋯` menu turns them off for that session (on this device).
@@ -196,7 +201,7 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   transcript in the remote server process (never the daemon), only files under `~/.claude/projects` (or
   `$CLAUDE_CONFIG_DIR`); step outputs and file text reach your paired devices only when you tap a step.
 - Hooks don't report everything (answering **No** with Esc, an interrupted turn, Claude killed): a few seconds
-  after the last event rt double-checks Claude's screen (its choice menu `❯ 1.`, its "esc to interrupt" status
+  after the last event rt double-checks Claude's screen (its choice menu `❯ 1.` or a question's `❯ Submit`, its "esc to interrupt" status
   or its spinner line, which still shows when a phone-sized screen cuts that status) and corrects the state.
 - `rt claude uninstall` removes exactly what install added. Claude sessions started before `install`, or running
   under a daemon started before this version, don't report until restarted.
@@ -253,8 +258,8 @@ Binary: ~1.4 MB (the web page and xterm.js are built in). `rt hook` takes a few 
   `ACORN=…/acorn/dist/acorn.js node web/safari12-check.mjs` (ES2019 syntax only, no newer APIs in the page's own
   code, no CSS Safari 12 drops). `web/compat.js` holds the polyfills; xterm.js is served from
   `web/vendor/safari12/` (`web/vendor/downlevel.sh`). Details: `docs/IOS-APP.md`.
-- `cargo test` runs 79 tests (≈40 s; sessions use `/bin/dash`, see below): 46 unit tests (SHA-1/base64 both ways/WebSocket framing, JSON, host names, pairing
-  codes, QR, hook summaries, choice-menu and busy detection, settings install/uninstall incl. the photo rule, the transcript reader on
+- `cargo test` runs 80 tests (≈40 s; sessions use `/bin/dash`, see below): 47 unit tests (SHA-1/base64 both ways/WebSocket framing, JSON, host names, pairing
+  codes, QR, hook summaries, choice-menu (incl. Claude's question dialogs) and busy detection, settings install/uninstall incl. the photo rule, the transcript reader on
   real recorded transcripts in `tests/fixtures/`, and the file browser's folder, paths and listings), 11 end-to-end tests of the local
   core (real PTYs, resize, idle/busy window close, snapshots, lagging client, `rt ls | head` ends quietly, Claude
   Code's session markers not inherited), 6 of the Claude support (hook

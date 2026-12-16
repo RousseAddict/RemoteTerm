@@ -48,6 +48,8 @@ const state = {
   skew: 0,             // Mac clock minus ours, in seconds (times in messages are the Mac's)
   banner: null,        // { id, kind } of the alert banner shown
   answeredSig: '',     // menu just answered (hidden until another one shows)
+  answerNote: null,    // { id, text }: a question's answer in its own words, for the toast
+  given: null,         // { key: 'id|since', list: [[question, answer]] }: for Claude's review
   peek: null,          // session id shown in the peek sheet
   sent: null,          // last message sent from the peek sheet: { id, at, busy }
   seen: new Set(),     // results already looked at (no longer sorted first)
@@ -276,7 +278,8 @@ function onMessage(m) {
       onAlert(m);
       break;
     case 'answered':
-      showToast(`Answered: ${m.label}`);
+      showToast(`Answered: ${state.answerNote && state.answerNote.id === String(m.id) ? state.answerNote.text : m.label}`);
+      state.answerNote = null;
       break;
     case 'said':
       if (state.sent && state.sent.id === String(m.id)) state.sent.at = m.at;
@@ -743,14 +746,22 @@ function onPress(target, fn) {
 
 // --- Answer buttons (peek sheet and the approval bar in the terminal view)
 
-function renderMenu(box, s) {
+// `textBox`: where you type your own answer to a question (the reply box next to the menu).
+function renderMenu(box, s, textBox) {
   const c = s.claude;
   const m = c && c.state === 'needs' ? c.menu : null;
   const sig = m && m.sig !== state.answeredSig ? m.sig : '';
   if (box.dataset.sig === sig) return !!sig;
   box.dataset.sig = sig;
   box.textContent = '';
+  box.submit = null;
+  box.picked = null;
   if (!sig) return false;
+  const q = questionOf(c, m);
+  if (q) {
+    renderChoices(box, s, m, q, textBox);
+    return true;
+  }
   const danger = isDangerous(c);
   for (const [key, label] of [...m.options, ['esc', 'Esc']]) {
     const btn = el('button', key === '1' ? 'yes' : key === 'esc' ? 'esc' : '', key === 'esc' ? 'Esc' : `${key} · ${label}`);
@@ -765,15 +776,126 @@ function renderMenu(box, s) {
         return;
       }
       send(`answer ${s.id} ${m.sig} ${key}`);
-      state.answeredSig = m.sig; // hidden until the screen shows another menu
-      resetDirect();
-      renderPeek();
-      updateApproval();
-      renderAgentLive();
+      answered(m.sig);
     });
     box.appendChild(btn);
   }
   return true;
+}
+
+function answered(sig) {
+  state.answeredSig = sig; // hidden until the screen shows another menu
+  resetDirect();
+  renderPeek();
+  updateApproval();
+  renderAgentLive();
+}
+
+// The question (AskUserQuestion) whose options are the menu on screen. Claude asks them one
+// after the other; its review ("Submit answers / Cancel") is an ordinary menu.
+function questionOf(c, m) {
+  if (c.need !== 'question') return null;
+  const labels = m.options.map((o) => o[1]);
+  const qs = (c.request && c.request.questions) || [];
+  for (let i = 0; i < qs.length; i++) {
+    const opts = qs[i].options || [];
+    if (opts.length && opts.every((o) => labels.some((l) => l.indexOf(optLabel(o)) === 0))) return { q: qs[i], n: i + 1, of: qs.length };
+  }
+  return (m.boxes || []).length ? { q: null, n: 0, of: qs.length } : null;
+}
+const optLabel = (o) => String(o && o.label !== undefined ? o.label : o);
+
+// A question's options: a tap picks (ticks, for a multi-select question), Send answers, as on
+// the Mac. Picks are kept per menu across redraws. Your own words come from the reply box.
+const picks = new Map();
+function renderChoices(box, s, m, info, textBox) {
+  const pickKey = `${s.id}|${m.sig}`;
+  const boxes = m.boxes || [];
+  if (!picks.has(pickKey)) {
+    if (picks.size > 30) picks.clear(); // menus answered on the Mac
+    picks.set(pickKey, (m.ticked || []).slice());
+  }
+  const picked = () => picks.get(pickKey) || [];
+  const setPicked = (keys) => picks.set(pickKey, keys);
+  const multi = boxes.length > 0;
+  const buttons = [];
+  for (const [key, label] of m.options) {
+    if (key === m.free && !textBox) continue; // in the terminal view, type it in the terminal
+    const ro = info.q && (info.q.options || []).find((o) => label.indexOf(optLabel(o)) === 0);
+    const boxed = boxes.indexOf(key) >= 0;
+    const b = el('button', `choice${boxed ? ' box' : ''}`);
+    b.appendChild(el('span', 'mark'));
+    const t = el('span', 'txt');
+    t.appendChild(el('span', 'name', key === m.free ? 'My own answer…' : ro ? optLabel(ro) : label));
+    const desc = key === m.free ? 'Type it in the box below' : ro && ro.description;
+    if (desc) t.appendChild(el('span', 'desc', desc));
+    b.appendChild(t);
+    onPress(b, (e) => {
+      e.preventDefault();
+      const was = picked();
+      if (boxed) setPicked(was.indexOf(key) >= 0 ? was.filter((k) => k !== key) : was.filter((k) => boxes.indexOf(k) >= 0).concat(key));
+      else setPicked([key]);
+      paint();
+      if (key === m.free && picked().indexOf(key) >= 0) textBox.focus();
+    });
+    buttons.push([key, b]);
+    box.appendChild(b);
+  }
+  const go = el('button', 'yes send', 'Send');
+  onPress(go, (e) => { e.preventDefault(); submit(false); });
+  const esc = el('button', 'esc', 'Esc');
+  onPress(esc, (e) => {
+    e.preventDefault();
+    send(`answer ${s.id} ${m.sig} esc`);
+    picks.delete(pickKey);
+    answered(m.sig);
+  });
+  box.appendChild(go);
+  box.appendChild(esc);
+
+  function paint() {
+    const p = picked();
+    for (const [key, b] of buttons) b.classList.toggle('on', p.indexOf(key) >= 0);
+    go.disabled = !p.length;
+    if (typeof syncSendButton === 'function') syncSendButton();
+  }
+  // From Send here, or from the reply box's send button (`fromBox`): words typed there answer
+  // as "Type something". Says whether it answered (or explained why not).
+  function submit(fromBox) {
+    const text = textBox ? textBox.value.replace(/\s+/g, ' ').trim() : '';
+    let keys = picked();
+    if (fromBox && text) {
+      if (!m.free) { showToast('Pick one of the choices, or answer in the terminal'); return true; }
+      keys = multi && keys.every((k) => boxes.indexOf(k) >= 0) ? keys.filter((k) => k !== m.free).concat(m.free) : [m.free];
+    }
+    if (!keys.length) {
+      if (fromBox) return false;
+      showToast(multi ? 'Tick at least one choice' : 'Pick a choice first');
+      return true;
+    }
+    const own = m.free && keys.indexOf(m.free) >= 0;
+    if (own && !text) {
+      showToast('Type your answer in the box below, then Send');
+      textBox.focus();
+      return true;
+    }
+    send(`answer ${s.id} ${m.sig} ${keys.join(',')}${own ? ` ${text}` : ''}`);
+    const names = new Map(buttons.map(([k, b]) => [k, b.querySelector('.name').textContent]));
+    state.answerNote = { id: String(s.id), text: keys.map((k) => (k === m.free ? `“${text}”` : names.get(k) || k)).join(', ') };
+    const given = `${s.id}|${s.claude.since}`;
+    if (!state.given || state.given.key !== given) state.given = { key: given, list: [] };
+    state.given.list.push([info.q ? info.q.question : '', state.answerNote.text]);
+    if (own) {
+      textBox.value = '';
+      textBox.dispatchEvent(new Event('input'));
+    }
+    picks.delete(pickKey);
+    answered(m.sig);
+    return true;
+  }
+  box.submit = submit;
+  box.picked = () => picked().length > 0;
+  paint();
 }
 
 function updateApproval() {
@@ -827,6 +949,21 @@ function renderRequest(box, s) {
   const p = (text, cls) => box.appendChild(el('p', cls || '', text));
   const code = (text) => box.appendChild(el('pre', 'code', text));
   if (c.need === 'question') {
+    const info = c.menu && c.menu.sig !== state.answeredSig ? questionOf(c, c.menu) : null;
+    if (info && info.q) {
+      if (info.of > 1) p(`Question ${info.n} of ${info.of}`, 'muted');
+      p(info.q.question || '', 'q');
+      if (info.q.multiSelect) p('Tick all that apply, then Send.', 'muted');
+      return;
+    }
+    // Claude's review of several answers: what this device answered, if it did.
+    if (c.menu && c.menu.options.some((o) => o[1] === 'Submit answers')) {
+      p('Review your answers', 'q');
+      const given = state.given && state.given.key === `${s.id}|${c.since}` ? state.given.list : [];
+      for (const [q, a] of given) p(q ? `${q} → ${a}` : `→ ${a}`, 'opt');
+      p('Send them to Claude?', 'muted');
+      return;
+    }
     for (const q of r.questions || []) {
       p(q.question || '', 'q');
       for (const o of q.options || []) p(`• ${o.label || o}${o.description ? ' — ' + o.description : ''}`, 'opt');
@@ -896,7 +1033,7 @@ function renderPeek() {
   } else if (c.state === 'error') {
     body.appendChild(el('p', 'risk', `The turn failed: ${c.error || 'API error'}`));
   } else body.appendChild(el('p', 'muted', 'Claude is ready for a prompt.'));
-  renderMenu($('peek-menu'), s);
+  renderMenu($('peek-menu'), s, $('peek-text'));
   $('peek-stop').hidden = !(c.state === 'working' || c.state === 'needs');
   $('peek-mode').textContent = modeName(c) || 'mode';
   renderReceipt();
@@ -962,6 +1099,8 @@ function confirmMode(id) {
 
 $('peek-send').addEventListener('click', () => {
   const t = $('peek-text');
+  const box = $('peek-menu');
+  if (box.submit && box.submit(true)) return; // a question is open: this answers it
   if (!t.value.trim()) return;
   sayTo(state.peek, t.value);
   t.value = '';

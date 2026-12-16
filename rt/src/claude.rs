@@ -147,17 +147,10 @@ pub fn tool_summary(tool: &str, input: &Value, cwd: &str) -> String {
 }
 
 /// True if the screen shows one of Claude's numbered choice menus (permission prompt, question,
-/// plan approval): the highlighted option is drawn as `❯ 1. Yes`.
+/// plan approval): the highlighted option is drawn as `❯ 1. Yes`, or the cursor is on the Submit
+/// line of a multi-select question.
 pub fn shows_choice_menu(screen: &str) -> bool {
-    let lines: Vec<&str> = screen.lines().collect();
-    let tail = &lines[lines.len().saturating_sub(20)..];
-    tail.iter().any(|l| {
-        let t = l.trim_start().trim_start_matches(['│', '|']).trim_start();
-        t.strip_prefix('❯').is_some_and(|r| {
-            let r = r.trim_start();
-            r.chars().next().is_some_and(|c| c.is_ascii_digit()) && r.contains(". ")
-        })
-    })
+    choice_menu(screen).is_some()
 }
 
 /// True if Claude is busy: "esc to interrupt" in its status bar, or its spinner line. A narrow
@@ -183,10 +176,58 @@ fn is_spinner(line: &str) -> bool {
 /// One of Claude's choice menus as shown on screen: the options and a signature of them. An
 /// answer carries the signature it was made for, and is typed only if the same menu is still
 /// on screen (a late tap must never answer a newer question).
-#[derive(Clone, Debug, PartialEq)]
+///
+/// A multi-select question (AskUserQuestion) draws check boxes: a digit ticks or unticks its
+/// option without moving the cursor, and the answer goes with Enter on the "Submit" (or "Next")
+/// line under the options. Its "Type something" option takes your own words once the cursor is
+/// on it. Rows count the options and that line, top to bottom, to move the cursor with arrows.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Menu {
+    /// (key, label), the label without its check box.
     pub options: Vec<(String, String)>,
     pub sig: String,
+    /// Same order as `options`: None without a check box, Some(ticked) with one.
+    pub boxes: Vec<Option<bool>>,
+    /// The option for your own words ("Type something."), while it is still empty.
+    pub free: Option<String>,
+    /// Same order as `options`: the row of each.
+    pub rows: Vec<usize>,
+    pub cursor: usize,
+    /// The row of the "Submit"/"Next" line of a multi-select question.
+    pub submit: Option<usize>,
+}
+
+impl Menu {
+    pub fn multi(&self) -> bool {
+        self.boxes.iter().any(Option::is_some)
+    }
+
+    fn index(&self, key: &str) -> Option<usize> {
+        self.options.iter().position(|(k, _)| k == key)
+    }
+
+    pub fn label(&self, key: &str) -> Option<&str> {
+        self.index(key).map(|i| self.options[i].1.as_str())
+    }
+
+    /// Some(ticked) for an option with a check box, None otherwise (or no such option).
+    pub fn ticked(&self, key: &str) -> Option<bool> {
+        self.index(key).and_then(|i| self.boxes[i])
+    }
+
+    pub fn row(&self, key: &str) -> Option<usize> {
+        self.index(key).map(|i| self.rows[i])
+    }
+}
+
+/// "[ ] Cheese" → ("Cheese", Some(false)), "[✔] Cheese" → ("Cheese", Some(true)).
+fn check_box(label: &str) -> (String, Option<bool>) {
+    for (mark, on) in [("[ ] ", false), ("[✔] ", true), ("[✓] ", true), ("[x] ", true), ("[X] ", true)] {
+        if let Some(rest) = label.strip_prefix(mark) {
+            return (rest.trim().to_string(), Some(on));
+        }
+    }
+    (label.to_string(), None)
 }
 
 fn parse_option(t: &str) -> Option<(String, String)> {
@@ -201,7 +242,7 @@ fn parse_option(t: &str) -> Option<(String, String)> {
 /// The last choice menu on screen (needs the "❯" highlight), wrapped option lines joined.
 pub fn choice_menu(screen: &str) -> Option<Menu> {
     let lines: Vec<&str> = screen.lines().collect();
-    let mut opts: Vec<(String, String)> = Vec::new();
+    let mut m = Menu::default();
     let mut marked = false;
     let mut in_run = false;
     for line in &lines[lines.len().saturating_sub(25)..] {
@@ -210,16 +251,31 @@ pub fn choice_menu(screen: &str) -> Option<Menu> {
             Some(r) => (true, r.trim_start()),
             None => (false, t),
         };
+        let row = m.rows.len() + usize::from(m.submit.is_some());
         if let Some((key, label)) = parse_option(rest) {
             if key == "1" {
-                opts.clear();
+                m = Menu::default();
                 marked = false;
             }
-            marked |= selected;
-            opts.push((key, label));
+            let row = m.rows.len() + usize::from(m.submit.is_some());
+            if selected {
+                marked = true;
+                m.cursor = row;
+            }
+            let (label, ticked) = check_box(&label);
+            m.options.push((key, label));
+            m.boxes.push(ticked);
+            m.rows.push(row);
             in_run = true;
+        } else if in_run && m.multi() && m.submit.is_none() && matches!(rest, "Submit" | "Next") {
+            if selected {
+                marked = true;
+                m.cursor = row;
+            }
+            m.submit = Some(row);
+            in_run = false;
         } else if in_run && !t.is_empty() && line.starts_with("     ") && !t.starts_with("Esc") {
-            if let Some(last) = opts.last_mut() {
+            if let Some(last) = m.options.last_mut() {
                 last.1.push(' ');
                 last.1.push_str(t);
             }
@@ -227,17 +283,19 @@ pub fn choice_menu(screen: &str) -> Option<Menu> {
             in_run = false;
         }
     }
-    if !marked || opts.is_empty() {
+    if !marked || m.options.is_empty() {
         return None;
     }
-    // FNV-1a over the options: cheap and stable.
+    m.free = m.options.iter().find(|(_, l)| l == "Type something." || l == "Type something").map(|(k, _)| k.clone());
+    // FNV-1a over the options (not their ticks: ticking is part of answering): cheap and stable.
     let mut h: u64 = 0xcbf29ce484222325;
-    for (k, l) in &opts {
+    for (k, l) in &m.options {
         for b in k.bytes().chain([b':']).chain(l.bytes()).chain([b'\n']) {
             h = (h ^ b as u64).wrapping_mul(0x100000001b3);
         }
     }
-    Some(Menu { options: opts, sig: format!("{h:016x}") })
+    m.sig = format!("{h:016x}");
+    Some(m)
 }
 
 /// The permission mode shown in Claude's status line ("manual mode", "auto mode",
@@ -515,6 +573,37 @@ mod tests {
         assert_eq!(screen_mode("  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents").as_deref(), Some("auto mode"));
         assert_eq!(screen_mode("  ⏵⏵ accept edits on (shift+tab to cycle)").as_deref(), Some("accept edits"));
         assert_eq!(screen_mode("plain shell $ echo turn it on"), None);
+    }
+
+    #[test]
+    fn question_menus_from_the_real_dialog() {
+        // AskUserQuestion as drawn by Claude Code 2.1.322 at 110 columns.
+        let single = "☐ Color\nPick a color\n❯ 1. Red\n     A bold, warm color that stands out.\n  2. Green\n     A calm, natural color.\n  3. Blue\n     A cool, steady color.\n  4. Type something.                     \n──────────\n  5. Chat about this\nEnter to select · ↑/↓ to navigate · Esc to cancel\n";
+        let m = choice_menu(single).unwrap();
+        assert_eq!(m.options.len(), 5);
+        assert_eq!(m.options[0].1, "Red A bold, warm color that stands out.");
+        assert!(!m.multi());
+        assert_eq!((m.free.as_deref(), m.submit, m.cursor), (Some("4"), None, 0));
+
+        let multi = "←  ☒ Color  ☐ Toppings  ✔ Submit  →\nWhich toppings?\n❯ 1. [✔] Cheese\n         Melted mozzarella.\n  2. [ ] Olives\n         Briny, salty bites.\n  3. [✔] Basil\n         Fresh herb.\n  4. [ ] Type something\n     Submit                     \n──────────\n  5. Chat about this\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel\n";
+        let m = choice_menu(multi).unwrap();
+        assert!(m.multi());
+        assert_eq!(m.options.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["1", "2", "3", "4", "5"]);
+        assert_eq!(m.options[3].1, "Type something", "the Submit line is not part of the last option");
+        assert_eq!(m.boxes, [Some(true), Some(false), Some(true), Some(false), None]);
+        assert_eq!((m.free.as_deref(), m.submit, m.row("5"), m.cursor), (Some("4"), Some(4), Some(5), 0));
+        let unticked = choice_menu(&multi.replace("[✔]", "[ ]")).unwrap();
+        assert_eq!(m.sig, unticked.sig, "ticking is answering, not a new question");
+        assert_ne!(m.sig, choice_menu(single).unwrap().sig);
+
+        let on_submit = multi.replace("❯ 1.", "  1.").replace("     Submit", "❯    Submit");
+        let m = choice_menu(&on_submit).expect("the cursor on Submit is still the menu");
+        assert_eq!(m.cursor, 4);
+        assert!(shows_choice_menu(&on_submit), "Claude still waits while the cursor is on Submit");
+
+        let typed = multi.replace("4. [ ] Type something", "4. [✔] Mushrooms");
+        assert_eq!(choice_menu(&typed).unwrap().free, None, "your words are already there");
+        assert!(choice_menu("Pick one\n  1. Red\n  2. Blue\n     Submit\n").is_none(), "no cursor, no menu");
     }
 
     #[test]

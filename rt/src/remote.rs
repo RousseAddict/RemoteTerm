@@ -988,10 +988,11 @@ impl Conn {
             }
             // Acting on a session without opening its terminal (agent page).
             "answer" => {
-                let id = words.next().unwrap_or("").to_string();
-                let sig = words.next().unwrap_or("").to_string();
-                let key = words.next().unwrap_or("").to_string();
-                self.answer(&id, &sig, &key)
+                // `answer ID SIG KEYS [TEXT…]`: KEYS is "esc", one option, or the options to tick
+                // in a multi-select question ("1,3"); TEXT goes in its "Type something" option.
+                let rest = line.splitn(5, ' ').collect::<Vec<_>>();
+                let arg = |i: usize| rest.get(i).copied().unwrap_or("").to_string();
+                self.answer(&arg(1), &arg(2), &arg(3), &arg(4))
             }
             "say" => {
                 // `say ID TEXT…`: the text keeps its spaces and newlines.
@@ -1237,28 +1238,95 @@ impl Conn {
     }
 
     /// Answer Claude's menu: only if the menu on screen is still the one the device saw.
-    fn answer(&mut self, id: &str, sig: &str, key: &str) -> io::Result<()> {
-        let screen = client::request(&self.ctx.paths, proto::SCREEN, id).unwrap_or_default();
-        let Some(menu) = claude::choice_menu(&screen) else {
+    fn answer(&mut self, id: &str, sig: &str, keys: &str, text: &str) -> io::Result<()> {
+        let Some(menu) = self.menu_of(id) else {
             return self.send_error("Claude isn't asking anything right now.");
         };
         if menu.sig != sig {
             return self.send_error("This question changed on the Mac: look again.");
         }
-        let (data, label): (&[u8], String) = match key {
-            "esc" => (b"\x1b", "Esc".into()),
-            k => match menu.options.iter().find(|(o, _)| o == k) {
-                Some((o, l)) => (o.as_bytes(), format!("{o}. {l}")),
-                None => return self.send_error("That option isn't in the menu."),
-            },
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let keys: Vec<&str> = keys.split(',').filter(|k| !k.is_empty()).collect();
+        let done = match keys.as_slice() {
+            ["esc"] => self.type_into(id, b"\x1b").map(|()| "Esc".to_string()).map_err(|e| e.to_string()),
+            [] => Err("Pick an option first.".to_string()),
+            _ if keys.iter().any(|k| menu.label(k).is_none()) => Err("That option isn't in the menu.".to_string()),
+            _ if menu.multi() && keys.iter().all(|k| menu.ticked(k).is_some()) => self.tick_and_submit(id, &menu, &keys, &text),
+            [key] => self.choose(id, &menu, key, &text),
+            _ => Err("Pick only one option.".to_string()),
         };
-        match self.type_into(id, data) {
-            Ok(()) => {
+        match done {
+            Ok(label) => {
                 self.audit(id, "answer", &label);
                 self.send(&format!(r#"{{"t":"answered","id":{},"label":{}}}"#, json_str(id), json_str(&label)))
             }
-            Err(e) => self.send_error(&e.to_string()),
+            Err(e) => self.send_error(&e),
         }
+    }
+
+    fn menu_of(&self, id: &str) -> Option<claude::Menu> {
+        claude::choice_menu(&client::request(&self.ctx.paths, proto::SCREEN, id).unwrap_or_default())
+    }
+
+    fn key(&self, id: &str, data: &[u8], pause_ms: u64) -> Result<(), String> {
+        self.type_into(id, data).map_err(|e| e.to_string())?;
+        thread::sleep(Duration::from_millis(pause_ms));
+        Ok(())
+    }
+
+    /// One option: its digit answers. The digit of "Type something" only puts the cursor in it:
+    /// your words follow, then Enter.
+    fn choose(&self, id: &str, menu: &claude::Menu, key: &str, text: &str) -> Result<String, String> {
+        let label = format!("{key}. {}", menu.label(key).unwrap_or_default());
+        if menu.free.as_deref() != Some(key) || text.is_empty() {
+            self.key(id, key.as_bytes(), 0)?;
+            return Ok(label);
+        }
+        self.key(id, key.as_bytes(), 200)?;
+        if self.menu_of(id).map(|m| m.cursor) != menu.row(key) {
+            return Err("Claude didn't open the text field: finish the answer on the Mac.".into());
+        }
+        self.key(id, text.as_bytes(), 150)?;
+        self.key(id, b"\r", 0)?;
+        Ok(format!("{key}. {text}"))
+    }
+
+    /// A multi-select question: tick and untick to match `keys` (a digit doesn't move the
+    /// cursor), write your words in "Type something" with the cursor on it, then Enter on Submit.
+    fn tick_and_submit(&self, id: &str, menu: &claude::Menu, keys: &[&str], text: &str) -> Result<String, String> {
+        let words = menu.free.as_deref().filter(|f| keys.contains(f) && !text.is_empty());
+        for ((key, _), ticked) in menu.options.iter().zip(&menu.boxes) {
+            let Some(ticked) = *ticked else { continue };
+            if Some(key.as_str()) != words && keys.contains(&key.as_str()) != ticked {
+                self.key(id, key.as_bytes(), 80)?;
+            }
+        }
+        if let Some(free) = words {
+            self.move_cursor(id, |m| m.row(free))?;
+            self.key(id, text.as_bytes(), 150)?;
+        }
+        self.move_cursor(id, |m| m.submit)?;
+        self.key(id, b"\r", 0)?;
+        let labels: Vec<&str> = keys.iter().map(|k| if Some(*k) == words { text } else { menu.label(k).unwrap_or_default() }).collect();
+        Ok(labels.join(" · "))
+    }
+
+    /// Move Claude's cursor with arrow keys to the row `target` names in the menu on screen,
+    /// reading the screen again after each try.
+    fn move_cursor(&self, id: &str, target: impl Fn(&claude::Menu) -> Option<usize>) -> Result<(), String> {
+        for _ in 0..3 {
+            let m = self.menu_of(id).ok_or("The question closed on the Mac.")?;
+            let to = target(&m).ok_or("The question changed on the Mac: finish it there.")?;
+            if m.cursor == to {
+                return Ok(());
+            }
+            let (arrow, n) = if to > m.cursor { (b"\x1b[B", to - m.cursor) } else { (b"\x1b[A", m.cursor - to) };
+            for _ in 0..n {
+                self.key(id, arrow, 60)?;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        Err("Couldn't move Claude's cursor: finish the answer on the Mac.".into())
     }
 
     /// Type a message as the user: text first (bracketed paste if it has several lines), then
@@ -1489,7 +1557,17 @@ fn sessions_json(paths: &Paths) -> String {
                     let menu = match claude::choice_menu(&screen).filter(|_| j.contains(r#""state":"needs""#)) {
                         Some(m) => {
                             let opts: Vec<String> = m.options.iter().map(|(k, l)| format!("[{},{}]", json_str(k), json_str(l))).collect();
-                            format!(r#"{{"sig":{},"options":[{}]}}"#, json_str(&m.sig), opts.join(","))
+                            let keys = |f: fn(Option<bool>) -> bool| -> String {
+                                m.options.iter().zip(&m.boxes).filter(|(_, b)| f(**b)).map(|((k, _), _)| json_str(k)).collect::<Vec<_>>().join(",")
+                            };
+                            let free = m.free.as_deref().map(json_str).unwrap_or_else(|| "null".into());
+                            format!(
+                                r#"{{"sig":{},"options":[{}],"boxes":[{}],"ticked":[{}],"free":{free}}}"#,
+                                json_str(&m.sig),
+                                opts.join(","),
+                                keys(|b| b.is_some()),
+                                keys(|b| b == Some(true))
+                            )
                         }
                         None => "null".to_string(),
                     };

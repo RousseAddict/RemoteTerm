@@ -439,7 +439,7 @@ fn remote_summary(paths: &Paths) -> String {
             let urls = remote::urls(st.port);
             let mut extra = vec![format!("{} connected", st.connected)];
             if let Some(t) = st.until {
-                extra.push(format!("until {}", remote::local_time(t, "%H:%M")));
+                extra.push(format!("until {}", remote::until_text(t, unix_now())));
             }
             format!("ON  {}  ({})", urls.main, extra.join(", "))
         }
@@ -582,7 +582,7 @@ fn remote_on(paths: &Paths, args: &[String]) -> i32 {
     };
     let urls = remote::urls(st.port);
     let limit = match st.until {
-        Some(t) => format!(" until {}", remote::local_time(t, "%H:%M")),
+        Some(t) => format!(" until {}", remote::until_text(t, unix_now())),
         None => " (no time limit; add --for 2h to turn it off automatically)".to_string(),
     };
     println!("Remote access is {}{limit}", if already { "already ON" } else { "ON" });

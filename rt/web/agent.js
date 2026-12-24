@@ -465,9 +465,13 @@ const BUILTINS = [
 ];
 let skills = null;   // [[name, description]] of the session in skillsFor, null while loading
 let skillsFor = null;
+let cmdsFromReply = false; // opened while typing a reply: closing it goes back to the reply box
 
+// The search field takes the focus when the keyboard is up already ("/" typed in the reply box),
+// so the next letters search; opened by a tap on a phone, the keyboard would only hide the list.
 function openCommands() {
   if (state.open === null) return;
+  cmdsFromReply = document.activeElement === $('agent-text') && nativeKeyboard !== false;
   $('cmds-search').value = '';
   $('cmds').hidden = false;
   if (skillsFor !== String(state.open)) {
@@ -476,11 +480,16 @@ function openCommands() {
     send(`commands ${state.open}`);
   }
   drawCommands();
-  if (!isTouch) $('cmds-search').focus(); // on a phone the keyboard would hide the list
+  if (!isTouch || cmdsFromReply) $('cmds-search').focus();
 }
 
 function closeCommands() {
   $('cmds').hidden = true;
+}
+
+function dismissCommands() {
+  closeCommands();
+  if (cmdsFromReply) $('agent-text').focus();
 }
 
 function onCommands(m) {
@@ -544,8 +553,15 @@ function pickText(text) {
 
 $('agent-slash').addEventListener('click', openCommands);
 $('cmds-search').addEventListener('input', drawCommands);
-$('cmds-close').addEventListener('click', closeCommands);
-$('cmds-backdrop').addEventListener('click', closeCommands);
+$('cmds-search').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { e.preventDefault(); dismissCommands(); return; }
+  if (e.key !== 'Enter') return;
+  e.preventDefault(); // Return picks the first match
+  const first = $('cmds-search').value.trim() && $('cmds-list').querySelector('.cmd-row');
+  if (first) first.click();
+});
+$('cmds-close').addEventListener('click', dismissCommands);
+$('cmds-backdrop').addEventListener('click', dismissCommands);
 
 // ---------------------------------------------------------------------------------------------
 // Photos for Claude: shrunk here to a JPEG of at most 2000 px (quicker to send, and Claude scales

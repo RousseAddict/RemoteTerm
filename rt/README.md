@@ -53,9 +53,10 @@ rt remote on --for 2h     # or without --for: stays on until `rt remote off`
 ```
 
 While it's on, `rt remote on --for 1h` or `rt remote on --no-limit` only changes the time limit (devices stay
-connected). From the phone: the `⋯` menu shows when it ends, with **+1 h** and **No limit** (or **Turn off in 1 h**
-when there is no limit), and a banner offers the same buttons once less than 10 minutes are left. When the time is
-up, the page says so.
+connected). `rt remote on` and `rt remote status` say when it ends, with the day when it isn't today (`--for 250h`:
+*until Mon Jan 4 02:51*). From the phone: the `⋯` menu shows when it ends and the time left (*10 d 10 h left*), with
+**+1 h** and **No limit** (or **Turn off in 1 h** when there is no limit), and a banner offers the same buttons once
+less than 10 minutes are left. When the time is up, the page says so.
 
 It prints the address (`http://<your-mac>.local:7681`) and a **QR code** (about 30 lines tall: make the window
 tall enough to show all of it). The first time, scan it with the
@@ -164,6 +165,7 @@ Every Claude started afterwards inside an rt session reports what it's doing:
   Code's useful built-ins (`/compact`, `/clear`, `/init`, `/context`, `/usage`, `/model`, `/resume`, `/rewind`,
   `/status`, `/export`, `/permissions`) and the skills this Claude offers (read from the list Claude Code records
   at the start of each conversation, names as you'd type them, e.g. `plugin-dev:create-plugin`), searchable.
+  Typing `/` moves the typing into the search (Return takes the first match, ✕ goes back to the reply box).
   Skills and `/compact` go into the reply box so you can add instructions; `/clear` asks first; commands that
   open a dialog in Claude Code (`/model`, `/context`…) are sent and the Terminal tab opens to answer it.
 - **＋ › Photo for Claude** in the Agent tab: take a photo or pick one (a screenshot of a bug, a sketch,

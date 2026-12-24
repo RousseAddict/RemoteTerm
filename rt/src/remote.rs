@@ -148,6 +148,21 @@ pub fn local_time(ts: u64, fmt: &str) -> String {
     }
 }
 
+/// When the time limit ends, as read by a person at `now`: `14:20` today, `tomorrow 14:20`, else
+/// with the day (`Sun Jan 3 14:20`), and the year when it's more than half a year away.
+pub fn until_text(t: u64, now: u64) -> String {
+    let day = |ts| local_time(ts, "%Y-%m-%d");
+    let time = local_time(t, "%H:%M");
+    if day(t) == day(now) {
+        return time;
+    }
+    if day(t) == day(now + 86400) {
+        return format!("tomorrow {time}");
+    }
+    let fmt = if t > now + 183 * 86400 { "%a %b %e %Y %H:%M" } else { "%a %b %e %H:%M" };
+    local_time(t, fmt).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// `90s`, `30m`, `2h`, `1h30m`, `1d`; a bare number means minutes.
 pub fn parse_duration(s: &str) -> Option<u64> {
     let (mut total, mut num, mut any) = (0u64, String::new(), false);
@@ -1382,7 +1397,7 @@ impl Conn {
                 None
             }
         };
-        let detail = until.map(|t| format!("until {}", local_time(t, "%H:%M"))).unwrap_or_else(|| "no time limit".into());
+        let detail = until.map(|t| format!("until {}", until_text(t, now()))).unwrap_or_else(|| "no time limit".into());
         log!("device '{}' changed the time limit: {detail}", self.device.as_deref().unwrap_or("?"));
         self.audit("-", "remote-time", &detail);
         self.send(&format!(r#"{{"t":"time","until":{}}}"#, until.map(|t| t.to_string()).unwrap_or_else(|| "null".into())))
@@ -1687,6 +1702,21 @@ mod tests {
         assert_eq!(parse_duration("0"), None);
         assert_eq!(parse_duration("2x"), None);
         assert_eq!(parse_duration(""), None);
+    }
+
+    #[test]
+    fn until_texts() {
+        let mut now = 1_800_000_000; // a local noon, so +1 h is still today
+        while local_time(now, "%H") != "12" {
+            now += 3600;
+        }
+        assert_eq!(until_text(now + 3600, now), local_time(now + 3600, "%H:%M"));
+        assert_eq!(until_text(now + 86400, now), format!("tomorrow {}", local_time(now + 86400, "%H:%M")));
+        let far = now + 250 * 3600;
+        let text = until_text(far, now);
+        assert!(text.starts_with(&local_time(far, "%a %b")) && text.ends_with(&local_time(far, " %H:%M")), "{text}");
+        assert!(!text.contains("  ") && !text.contains(&local_time(far, "%Y")), "{text}");
+        assert!(until_text(now + 400 * 86400, now).contains(&local_time(now + 400 * 86400, " %Y ")));
     }
 
     #[test]

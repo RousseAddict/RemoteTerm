@@ -1188,16 +1188,33 @@ $('banner').addEventListener('click', () => {
 
 const TIMER_WARN = 10 * 60; // banner when less than this is left (seconds)
 function macNow() { return Date.now() / 1000 + state.skew; }
+// Mac time `t` for people: the time today, "tomorrow" and the time, else with the date (and the
+// year when it's more than half a year away), as `rt remote on --for 250h` can set.
 function clockTime(t) {
-  return new Date((t - state.skew) * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const d = new Date((t - state.skew) * 1000);
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const now = new Date();
+  const midnight = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((midnight(d) - midnight(now)) / 86400000);
+  if (days === 0) return time;
+  if (days === 1) return `tomorrow ${time}`;
+  const date = { weekday: 'short', month: 'short', day: 'numeric' };
+  if (Math.abs(days) > 183) date.year = 'numeric';
+  return `${d.toLocaleDateString([], date)}, ${time}`;
 }
 function timeLeft(secs) {
   if (secs < 60) return `${Math.max(0, Math.round(secs))} s`;
   const mins = Math.ceil(secs / 60);
   if (mins < 60) return `${mins} min`;
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  return m ? `${h} h ${m} min` : `${h} h`;
+  if (mins < 24 * 60) {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m ? `${h} h ${m} min` : `${h} h`;
+  }
+  const hours = Math.round(mins / 60);
+  const d = Math.floor(hours / 24);
+  const h = hours % 24;
+  return h ? `${d} d ${h} h` : `${d} d`;
 }
 function renderTimer() {
   const u = state.until;

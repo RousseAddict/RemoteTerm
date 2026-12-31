@@ -1653,7 +1653,9 @@ fn forward(mut sock: UnixStream, out: Arc<Mutex<TcpStream>>, generation: Arc<Ato
     }
 }
 
-/// Environment for sessions started from the page: the server's, as a browser terminal.
+/// Environment for sessions started from the page: the server's, as a 256-color terminal.
+/// No COLORTERM=truecolor: a session outlives the device that started it, and Terminal.app
+/// before macOS 26 misreads 24-bit colors when it attaches later.
 fn web_env() -> Vec<String> {
     let mut env: Vec<String> = client::current_env()
         .into_iter()
@@ -1663,7 +1665,6 @@ fn web_env() -> Vec<String> {
         })
         .collect();
     env.push("TERM=xterm-256color".into());
-    env.push("COLORTERM=truecolor".into());
     env
 }
 

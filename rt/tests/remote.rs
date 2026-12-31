@@ -384,7 +384,7 @@ fn a_session_started_from_the_phone_reports_its_exit() {
     let attached = ws.expect("attached");
     assert!(attached.contains("\"id\":1"), "{attached}");
     assert!(ws.expect("size").contains("\"rows\":30,\"cols\":50"));
-    ws.input("echo \"hi-$((1+1)) [$TERM] $(stty size)\"\r");
+    ws.input("echo \"hi-$((1+1)) [$TERM${COLORTERM:+ $COLORTERM}] $(stty size)\"\r");
     ws.wait_output("hi-2 [xterm-256color] 30 50");
     ws.input("exit 5\r");
     let exit = ws.expect("exit");
